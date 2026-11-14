@@ -996,10 +996,11 @@ function detachPlayer() {
 
 /* Broadcast closed captions are EIA-608 data carried inside the video itself, not a separate
    track, and they survive the transcode: ffmpeg lifts them out of the MPEG-2 user data and
-   every encoder here (libx264, h264_nvenc, h264_vaapi) writes them back as A/53 SEI by
-   default, which hls.js then decodes into a text track. Hardware *decoding* is the one thing
-   that loses them — mpeg2_cuvid never exports the side data, so there is nothing left to
-   re-embed — which makes TABLOWEB_HWDECODE and captions mutually exclusive.
+   every encoder here (libx264, h264_nvenc, h264_vaapi, and the Jetson image's patched
+   h264_nvmpi) writes them back as A/53 SEI by default, which hls.js then decodes into a text
+   track. Hardware *decoding* is the one thing that loses them — mpeg2_cuvid never exports the
+   side data, so there is nothing left to re-embed — which makes TABLOWEB_HWDECODE and captions
+   mutually exclusive.
    The FAST channels are different again: their captions come from the CDN as subtitle
    renditions in the manifest, which hls.js only renders once one is selected.
 

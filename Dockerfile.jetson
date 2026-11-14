@@ -1,0 +1,137 @@
+# Tablo web for NVIDIA Jetson (JetPack 5 / L4T R35), encoding H.264 on the Jetson's own encoder.
+#
+# The other NVIDIA path, h264_nvenc, needs a desktop or server GPU and CUDA's video SDK.
+# A Jetson's encoder sits behind the L4T Multimedia API instead, which stock ffmpeg cannot reach,
+# so this image builds ffmpeg with jetson-ffmpeg's nvmpi codecs (h264_nvmpi, mpeg2_nvmpi). They
+# are linked against stub libraries: the real L4T libraries and device nodes are the host's,
+# mounted at start by the NVIDIA container runtime, so nothing NVIDIA ships is baked in and the
+# container follows whatever L4T the host has.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d --build
+#
+# See docs/docker.md#nvidia-jetson.
+
+# ------------------------------------------------------------------------- ffmpeg with nvmpi
+# The same Ubuntu release as the aspnet image below, so what this links against is exactly what
+# the runtime stage installs.
+FROM ubuntu:24.04 AS ffmpeg
+
+# Pinned and checksummed. FFmpeg stays on 8.1, as the Windows install does: 9.x runs multi-view
+# at about half speed. The Multimedia API package only contributes headers and the sample classes
+# nvmpi compiles in; it is L4T R35.6's, matching JetPack 5.1.
+ARG FFMPEG_VERSION=8.1.3
+ARG FFMPEG_SHA256=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
+ARG JETSON_FFMPEG_COMMIT=64df5aa2eead76bfc749359481585dea1c582237
+ARG JETSON_FFMPEG_SHA256=dc99b1dc7d91624d33ced6df50e8f55bdb4e209d3c4fa1965f63eea690014d5d
+ARG L4T_MMAPI_DEB=nvidia-l4t-jetson-multimedia-api_35.6.5-20260701022834_arm64.deb
+ARG L4T_MMAPI_SHA256=e93de85e0693fac5c38068ac4c5da4eeca658a16d20153d8a0b6b7ae9cf6abf4
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates cmake curl patch pkg-config xz-utils \
+      libgnutls28-dev libx264-dev zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+RUN curl -fsSLo mmapi.deb \
+      "https://repo.download.nvidia.com/jetson/t194/pool/main/n/nvidia-l4t-jetson-multimedia-api/${L4T_MMAPI_DEB}" \
+ && echo "${L4T_MMAPI_SHA256}  mmapi.deb" | sha256sum -c - \
+ && dpkg-deb -x mmapi.deb mmapi \
+ && rm mmapi.deb \
+ && curl -fsSLo jetson-ffmpeg.tar.gz \
+      "https://github.com/Keylost/jetson-ffmpeg/archive/${JETSON_FFMPEG_COMMIT}.tar.gz" \
+ && echo "${JETSON_FFMPEG_SHA256}  jetson-ffmpeg.tar.gz" | sha256sum -c - \
+ && mkdir jetson-ffmpeg \
+ && tar xzf jetson-ffmpeg.tar.gz -C jetson-ffmpeg --strip-components=1 \
+ && rm jetson-ffmpeg.tar.gz \
+ && curl -fsSLo ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+ && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
+ && mkdir ffmpeg \
+ && tar xJf ffmpeg.tar.xz -C ffmpeg --strip-components=1 \
+ && rm ffmpeg.tar.xz
+
+# L4T R35's headers predate the kernel's own stateless H.264 controls, which Ubuntu 22.04 and later
+# ship in <linux/v4l2-controls.h>, and declare five structs of the same names in a block they mark
+# "not currently implemented". Rename NVIDIA's copies out of the way; nothing built here uses them.
+RUN sed -i -E 's/\b(v4l2_ctrl_h264_sps|v4l2_ctrl_h264_pps|v4l2_ctrl_h264_scaling_matrix|v4l2_h264_weight_factors|v4l2_h264_dpb_entry)\b/nv_unused_\1/g' \
+      mmapi/usr/src/jetson_multimedia_api/include/v4l2_nv_extensions.h
+
+# Our changes to nvmpi, applied before anything is built from it. See jetson/patches/README.md.
+COPY jetson/patches/ patches/
+
+# ffmpeg opens libnvmpi only when an nvmpi codec is used, finding it through the rpath, so it still
+# starts, and still encodes in software, without the Jetson's devices. The rpath-link is for
+# configure's test link, which needs nvmpi's own dependencies: the stubs. Static libav*, so the
+# image carries two binaries and libnvmpi.
+RUN for p in patches/*.patch; do [ -e "$p" ] || continue; patch -p1 -d jetson-ffmpeg < "$p"; done \
+ && cmake -S jetson-ffmpeg -B nvmpi-build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/opt/ffmpeg \
+      -DWITH_STUBS=ON \
+      -DJETSON_MULTIMEDIA_API_DIR=/build/mmapi/usr/src/jetson_multimedia_api \
+ && cmake --build nvmpi-build -j"$(nproc)" \
+ && cmake --install nvmpi-build \
+ && (cd jetson-ffmpeg && ./ffpatch.sh ../ffmpeg) \
+ && cd ffmpeg \
+ && { PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig ./configure \
+        --prefix=/opt/ffmpeg \
+        --enable-gpl --enable-nvmpi --enable-libx264 --enable-gnutls \
+        --disable-doc --disable-debug --disable-ffplay \
+        --extra-ldflags="-Wl,-rpath-link,/build/jetson-ffmpeg/stubs -Wl,-rpath,/opt/ffmpeg/lib" \
+      || { tail -n 40 ffbuild/config.log; false; }; } \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /opt/ffmpeg/include /opt/ffmpeg/share /opt/ffmpeg/lib/pkgconfig /opt/ffmpeg/lib/*.a
+
+# ------------------------------------------------------------------------------------ app
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble AS build
+WORKDIR /src
+
+# Where restore fetches packages from: nuget.org unless a mirror or proxy feed is wanted instead.
+ARG NUGET_SOURCE=https://api.nuget.org/v3/index.json
+
+# Restore first, as its own layer: the dependency graph changes far less often than the code.
+COPY src/TabloWeb/TabloWeb.csproj src/TabloWeb/
+COPY src/TabloWeb.Core/TabloWeb.Core.csproj src/TabloWeb.Core/
+RUN dotnet restore src/TabloWeb/TabloWeb.csproj --source "$NUGET_SOURCE"
+
+COPY src/ src/
+RUN dotnet publish src/TabloWeb/TabloWeb.csproj -c Release -o /app --no-restore
+
+# -------------------------------------------------------------------------------- runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble
+
+# libegl1: the L4T buffer libraries link libEGL, and the host mounts only NVIDIA's implementation
+# behind it, not the loader. Everything else NVIDIA comes from the host at start.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl libegl1 libgnutls30t64 libx264-164 \
+ && rm -rf /var/lib/apt/lists/*
+
+# What L4T's own images carry, so an ldconfig run inside the container still finds the host's
+# libraries once they are mounted.
+RUN printf '/usr/lib/aarch64-linux-gnu/tegra\n/usr/lib/aarch64-linux-gnu/tegra-egl\n' \
+      > /etc/ld.so.conf.d/nvidia-tegra.conf
+
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
+WORKDIR /app
+COPY --from=build /app .
+
+# One scratch directory holds both work trees, so a single mount covers them and the app can still
+# wipe each at startup (it cannot delete a mount point itself).
+ENV PATH=/opt/ffmpeg/bin:$PATH \
+    TABLOWEB_URLS=http://0.0.0.0:8787 \
+    TABLOWEB_CONFIG_DIR=/config \
+    TABLOWEB_STREAM_DIR=/var/tmp/tabloweb/stream \
+    TABLOWEB_MOSAIC_DIR=/var/tmp/tabloweb/mosaic \
+    TABLOWEB_ENCODER=jetson
+
+VOLUME ["/config"]
+
+EXPOSE 8787
+
+# The Tablo may be unreachable or still loading its guide; that is not the container's health.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+  CMD curl -fsS http://127.0.0.1:8787/healthz || exit 1
+
+ENTRYPOINT ["dotnet", "TabloWeb.dll"]

@@ -45,8 +45,9 @@ decode natively.
   that understands a recording is still being transcoded.
 - **Adapts to where you are** — full bitrate on your own network, roughly half of it for a viewer
   out on the internet, whose stream has to climb your upload link.
-- **Encodes on the GPU when there is one** — NVIDIA NVENC or VA-API (Intel Quick Sync / AMD),
-  each verified with a real test encode at startup, falling back to software if it fails.
+- **Encodes on the GPU when there is one** — NVIDIA NVENC, VA-API (Intel Quick Sync / AMD) or an
+  NVIDIA Jetson's own encoder, each verified with a real test encode at startup, falling back to
+  software if it fails.
 
 It is **read-only**: it plays what the DVR has and shows what is scheduled, but does not schedule
 or delete anything.
@@ -85,6 +86,9 @@ docker compose -f docker-compose.yml -f docker-compose.nvidia.yml up -d
 
 # Intel Quick Sync or AMD, via VA-API
 docker compose -f docker-compose.yml -f docker-compose.vaapi.yml up -d
+
+# NVIDIA Jetson (JetPack 5). Set up .env first — see docs/docker.md#nvidia-jetson
+docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d --build
 ```
 
 See **[docs/docker.md](docs/docker.md)** for GPU passthrough, reverse proxies, storage and
@@ -161,7 +165,7 @@ Everything is an environment variable and everything has a default. The commonly
 |---|---|---|
 | `TABLO_EMAIL` / `TABLO_PASSWORD` | — | Sign in without a browser |
 | `TABLOWEB_URLS` | `http://0.0.0.0:8787` | Where to listen |
-| `TABLOWEB_ENCODER` | `auto` | `auto`, `cpu`, `nvenc`, `vaapi` |
+| `TABLOWEB_ENCODER` | `auto` | `auto`, `cpu`, `nvenc`, `vaapi`, `jetson` |
 | `TABLOWEB_MAX_HEIGHT` | — | Cap the picture height, e.g. `480` |
 | `TABLOWEB_MAX_STREAMS` | `3` | Concurrent viewers |
 | `TABLOWEB_COOKIE_SECURE` | off | Set behind TLS |
@@ -184,7 +188,7 @@ request. Close the tab and the tuner comes back.
 
 - **[Configuration](docs/configuration.md)** — every setting, and when to reach for it
 - **[Docker](docs/docker.md)** — GPUs, reverse proxies, storage, updates
-- **[Encoding](docs/encoding.md)** — CPU vs NVENC vs VA-API, measured, and how to size a machine
+- **[Encoding](docs/encoding.md)** — CPU vs NVENC vs VA-API vs Jetson, measured, and how to size a machine
 - **[The Tablo protocol](docs/protocol.md)** — how the 4th-gen API works, for anyone building
   something of their own
 - **[Troubleshooting](docs/troubleshooting.md)** — channels that will not tune, a DVR that stops
@@ -196,7 +200,8 @@ request. Close the tab and the tuner comes back.
   The older generations speak a completely different protocol and are not supported.
 - ffmpeg 6 or newer.
 - A machine with roughly two spare cores per concurrent viewer for software encoding, or almost
-  nothing at all with a GPU.
+  nothing at all with a GPU. A Jetson is in between: its encoder does the H.264, but decoding and
+  deinterlacing stay on its CPU — see [Encoding](docs/encoding.md#nvidia-jetson).
 
 ## Building on this
 

@@ -11,9 +11,9 @@ interlaced. No browser decodes either codec. So every playback request starts an
 pulls the Tablo playlist and writes out a fresh H.264/AAC HLS tree:
 
 ```
-Tablo HLS ──▶ deinterlace (yadif, only frames marked interlaced)
+Tablo HLS ──▶ deinterlace (yadif or bwdif, only frames marked interlaced)
           ──▶ optional downscale
-          ──▶ H.264  (nvenc / vaapi / libx264)
+          ──▶ H.264  (nvenc / vaapi / nvmpi / libx264)
           ──▶ AAC stereo
           ──▶ HLS on disk ──▶ browser
 ```
@@ -26,11 +26,13 @@ stay comfortably ahead without burning cores rendering hours nobody will watch.
 
 `TABLOWEB_ENCODER` takes:
 
-- **`auto`** (default) — try NVENC, then VA-API, then software.
-- **`cpu`** — software only. The honest choice on a machine with no usable GPU: it skips two
+- **`auto`** (default) — try NVENC, then VA-API, then a Jetson's encoder, then software.
+- **`cpu`** — software only. The honest choice on a machine with no usable GPU: it skips the
   probes that are going to fail.
 - **`nvenc`** — NVIDIA.
 - **`vaapi`** — Intel Quick Sync or AMD on Linux.
+- **`jetson`** — an NVIDIA Jetson's own encoder (`h264_nvmpi`), using the ffmpeg that
+  `Dockerfile.jetson` builds. See [below](#nvidia-jetson).
 
 Each is confirmed by actually encoding thirty frames of colour bars at startup. This matters more
 than it sounds: `ffmpeg -encoders` will happily list `h264_nvenc` on a machine with no NVIDIA
@@ -55,6 +57,71 @@ it, and turn it back off if a marginal channel starts breaking up.
 
 VA-API has not been measured here, but sits in the same territory: a fixed-function encoder, a
 few percent of a core, essentially free.
+
+## NVIDIA Jetson
+
+Measured 2026-11-13 on a Jetson AGX Xavier (JetPack 5.1 / L4T R35.6) in its `MODE_30W_ALL` power
+mode, which holds all eight Carmel cores to 1.19 GHz (MAXN allows 2.27), in the Jetson image
+(`Dockerfile.jetson`, ffmpeg 8.1.3). One transcode each, to H.264 plus AAC stereo, from synthetic
+broadcast-like MPEG-2 at 15 Mbps with AC3 audio: CPU per second of video, and how far above
+realtime it ran flat out.
+
+| Source | Pipeline | CPU | Speed |
+|---|---|---|---|
+| 1080i | software decode, `yadif`, `h264_nvmpi` | 201% of a core | 1.8x |
+| 1080i | software decode, **`bwdif`**, `h264_nvmpi` (the default here) | **96%** | 2.8x |
+| 1080i | `mpeg2_nvmpi` decode, `bwdif` on every frame, `h264_nvmpi` | 171% | 1.3x |
+| 1080i | software decode, `bwdif`, `libx264 veryfast` | 459% | **0.9x** |
+| 720p60 | software decode, `h264_nvmpi` | 76% | 2.5x |
+| 720p60 | `mpeg2_nvmpi` decode, `h264_nvmpi` | 153% | 1.3x |
+| 720p60 | software decode, `libx264 veryfast` | 346% | 1.1x |
+
+What that says:
+
+- **The encoder is the win:** about a fifth of the CPU of x264, which on these cores cannot
+  quite keep a single 1080i channel at realtime.
+- **The deinterlacer is the next biggest thing.** FFmpeg has NEON code for `bwdif` and none for
+  `yadif`, so on ARM `bwdif` costs half as much. The Jetson overlay sets
+  `TABLOWEB_DEINTERLACER=bwdif`.
+- **Hardware decoding is a loss here.** `mpeg2_nvmpi` hands frames back through a CPU copy, which
+  costs more than decoding MPEG-2 in software. It also marks every frame progressive, so the
+  deinterlacer has to process everything blind, and it drops the closed captions. So decoding
+  stays in software and `TABLOWEB_HWDECODE` is not wired up for the Jetson.
+
+The Jetson's encoder has no constant-quality mode, so it runs VBR at an average of
+`TABLOWEB_BITRATE` (4 Mbps on the LAN, 1.5 Mbps remote) under the usual `maxrate` ceiling, as
+High profile, level 4.1. nvmpi would otherwise signal level 5.1, which some TV browsers refuse.
+There are no B-frames: nvmpi stamps each packet's decode time with its presentation time, which
+reordered frames would break.
+
+On real channels, from a Tablo 4G DUAL over Ethernet, in the same power mode:
+
+| Stream | Output | CPU (ffmpeg) | Bitrate |
+|---|---|---|---|
+| Live 1080i (a CBS station) | 1920x1080, 29.97 fps | 85–100% of a core | 2–5 Mbps |
+| Live 480i subchannel, anamorphic 16:9 | 720x480, SAR 32:27 | 51–57% | 4–4.5 Mbps |
+| A 1080i recording, transcoding ahead at 3x realtime | 1920x1080, 29.97 fps | 230–265% | 4–5 Mbps |
+| Multi-view: two antenna panes and one free streaming pane | 1920x1080, 30 fps | about 240% | 4–5 Mbps |
+
+The bitrate target does not scale with the picture, so SD channels get the same average as HD:
+more than they need on the LAN. Lower `TABLOWEB_BITRATE` if that matters.
+
+Captions, aspect ratio and colour description come through by way of a patch to nvmpi
+(`jetson/patches/`). The encoder's own VUI writer cannot be told the colorimetry and labels every
+picture BT.601, so the patch leaves it off and has FFmpeg's `h264_metadata` filter write the
+frames' sample aspect ratio and colour description into the SPS instead; colour a source does not
+state is left unstated, as libx264 leaves it. To check after changing anything there, transcode a
+captioned anamorphic SD clip, such as FFmpeg's `fate-suite/sub/Closedcaption_rollup.m2v`, and an
+HD clip tagged BT.709, then compare:
+
+```bash
+ffprobe -v error -select_streams v -show_entries stream=profile,level,sample_aspect_ratio out.ts
+ffprobe -v error -select_streams v -show_frames -show_entries frame_side_data=side_data_type out.ts | grep -c A53
+ffmpeg -i out.ts -map 0:v -frames:v 1 -c copy -bsf:v trace_headers -f null - 2>&1 | grep -E 'colour_primaries|matrix_coefficients'
+```
+
+The captions count should match the source's (135 frames for that clip), and the BT.709 clip
+should show `colour_primaries` and `matrix_coefficients` of 1.
 
 ## Windows
 

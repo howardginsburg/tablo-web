@@ -10,3 +10,10 @@ publish/
 .vscode/
 *.user
 *.suo
+
+# A local deployment: compose settings, and runtime state when it lives beside the checkout
+/.env
+/config/
+/scratch/
+/stream/
+/mosaic/

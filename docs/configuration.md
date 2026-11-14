@@ -180,10 +180,11 @@ phone and bad on a television.
 
 | Variable | Default | |
 |---|---|---|
-| `TABLOWEB_ENCODER` | `auto` | `auto`, `cpu`, `nvenc`, `vaapi` |
+| `TABLOWEB_ENCODER` | `auto` | `auto`, `cpu`, `nvenc`, `vaapi`, `jetson` |
 | `TABLOWEB_X264_PRESET` | `veryfast` | Software speed/quality trade |
 | `TABLOWEB_THREADS` | `0` (ffmpeg decides) | Cores per software transcode |
 | `TABLOWEB_MAX_HEIGHT` | — | Cap the picture height, e.g. `480` |
+| `TABLOWEB_DEINTERLACER` | `yadif` | `yadif` or `bwdif` (the Jetson overlay uses `bwdif`) |
 | `TABLOWEB_GPU` | first PCI device | NVIDIA card, as a UUID |
 | `TABLOWEB_HWDECODE` | off | Decode on the GPU too (NVIDIA) |
 | `TABLOWEB_VAAPI_DEVICE` | `/dev/dri/renderD128` | VA-API render node |
@@ -195,12 +196,19 @@ container. If the test fails the app says why, in one line, and carries on in so
 **`TABLOWEB_HWDECODE` costs you closed captions.** Broadcast captions are EIA-608 data buried
 in the MPEG-2 video, and the software decoder is the only one that hands them on: `mpeg2_cuvid`
 drops them, so there is nothing for the encoder to re-embed and the CC button never appears. Every
-encoder here (x264, NVENC, VA-API) preserves them by default, so a GPU *encode* is free of this —
-it is GPU decoding alone that loses them.
+encoder here (x264, NVENC, VA-API and the Jetson's) preserves them by default, so a GPU *encode* is
+free of this — it is GPU decoding alone that loses them.
 
 `TABLOWEB_GPU` takes the UUID from `nvidia-smi -L`, not an index. Indexes move the day a card is
 added, and CUDA's default ordering is by capability rather than slot, so an index can quietly
 select a different card from the one you meant.
+
+**`TABLOWEB_DEINTERLACER`** picks the software deinterlacer for live TV, recordings and multi-view
+alike. Both run in mode `0:-1:1`: one frame out per frame in, and only the frames flagged
+interlaced are touched. `bwdif` builds on yadif with better interpolation. On ARM it is also much
+the cheaper, because FFmpeg has NEON code for it and none for `yadif` (measured on a Jetson: 96% of
+a core against 201% for a 1080i channel). Both have x86 SIMD code, so elsewhere `yadif` stays the
+default.
 
 Details, measurements and how to size a machine: **[encoding.md](encoding.md)**.
 
@@ -210,6 +218,7 @@ Details, measurements and how to size a machine: **[encoding.md](encoding.md)**.
 |---|---|---|---|
 | `TABLOWEB_CQ` | `TABLOWEB_REMOTE_CQ` | `30` / `34` | NVENC quality target |
 | `TABLOWEB_CRF` | `TABLOWEB_REMOTE_CRF` | `22` / `26` | x264 and VA-API quality target |
+| `TABLOWEB_BITRATE` | `TABLOWEB_REMOTE_BITRATE` | `4M` / `1500k` | Jetson average bitrate |
 | `TABLOWEB_MAXRATE` | `TABLOWEB_REMOTE_MAXRATE` | `6M` / `2500k` | Bitrate ceiling |
 
 Two profiles, chosen per viewer by their address. The "local" one assumes there is more bandwidth
@@ -217,7 +226,8 @@ than a broadcast channel needs; the "remote" one assumes the stream is climbing 
 link shared with everything else in the house.
 
 Higher numbers mean lower quality in every one of these dials. The quality target is what usually
-drives the bitrate; `maxrate` only catches the spikes.
+drives the bitrate; `maxrate` only catches the spikes. A Jetson's encoder has no quality target,
+so there it is `TABLOWEB_BITRATE` that drives it, as an average, with `maxrate` as the ceiling.
 
 ## Updates
 

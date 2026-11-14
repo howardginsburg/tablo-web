@@ -1,0 +1,510 @@
+nvmpi: closed captions, aspect ratio and colour through the encoder; load libnvmpi on demand
+
+Against Keylost/jetson-ffmpeg 64df5aa. Applied by Dockerfile.jetson with `patch -p1` before
+libnvmpi is built and before ffpatch.sh copies the codecs into FFmpeg.
+
+- Closed captions: A/53 caption data on input frames (AV_FRAME_DATA_A53_CC, which FFmpeg's MPEG-2
+  decoder exports) is written back into the H.264 stream as a user_data_registered_itu_t_t35 SEI,
+  as libx264 and h264_nvenc do. On by default; `-a53cc 0` turns it off.
+- Sample aspect ratio and colour description: each packet (and the extradata, with a global
+  header) goes through FFmpeg's h264_metadata filter, which writes the frames' SAR, colour
+  primaries, transfer, matrix and range into the SPS VUI, so anamorphic SD channels keep their
+  shape and players convert colour correctly. Colour the frames do not state is left unstated, as
+  libx264 does. The encoder's own VUI writer stays off: it cannot be told the colorimetry, and
+  labels every picture BT.601 with reserved primaries and transfer.
+- libnvmpi is dlopen()ed when an nvmpi codec is opened instead of being linked. The L4T libraries
+  behind it refuse to load without the Jetson's devices, and as a link-time dependency they
+  stopped every ffmpeg command from starting, software-only ones included.
+- A missing or unreachable encoder device is now an error from avcodec_open2 rather than a NULL
+  dereference.
+- ffpatch.sh: the h264 encoder selects atsc_a53 and h264_metadata_bsf (hevc: atsc_a53); -lnvmpi
+  is no longer linked; nvmpi_load.h is copied in alongside the codecs.
+
+diff --git a/ffmpeg_dev/common/libavcodec/nvmpi_dec.c b/ffmpeg_dev/common/libavcodec/nvmpi_dec.c
+index 659c28e..60c4c2e 100644
+--- a/ffmpeg_dev/common/libavcodec/nvmpi_dec.c
++++ b/ffmpeg_dev/common/libavcodec/nvmpi_dec.c
+@@ -6,6 +6,7 @@
+ #include "avcodec.h"
+ #include "decode.h"
+ #include "internal.h"
++#include "nvmpi_load.h"
+ #include "libavutil/buffer.h"
+ #include "libavutil/common.h"
+ #include "libavutil/frame.h"
+@@ -50,6 +51,10 @@ static int nvmpi_init_decoder(AVCodecContext *avctx)
+ {
+ 	nvmpiDecodeContext *nvmpi_context = avctx->priv_data;
+ 	nvDecParam param={0};
++	int ret;
++
++	if((ret = nvmpi_load(avctx)) < 0)
++		return ret;
+ 	
+ 	param.codingType =nvmpi_get_codingtype(avctx);
+ 	if (param.codingType == NV_VIDEO_CodingUnused)
+diff --git a/ffmpeg_dev/common/libavcodec/nvmpi_enc.c b/ffmpeg_dev/common/libavcodec/nvmpi_enc.c
+index 127ea82..3a95c3f 100644
+--- a/ffmpeg_dev/common/libavcodec/nvmpi_enc.c
++++ b/ffmpeg_dev/common/libavcodec/nvmpi_enc.c
+@@ -1,6 +1,9 @@
+ #include <nvmpi.h>
+ #include "avcodec.h"
++#include "bsf.h"
+ #include "internal.h"
++#include "atsc_a53.h"
++#include "nvmpi_load.h"
+ #include <stdio.h>
+ #include "libavutil/avstring.h"
+ #include "libavutil/avutil.h"
+@@ -35,6 +38,16 @@ static const AVRational NVENC_TIMEBASE = {1, 1000000};
+ #define OPT_packet_pool_size_MAX 32
+ #define OPT_packet_pool_size_DEFAULT 10
+ 
++// Closed captions waiting for the packet their frame becomes. A frame's timestamp comes back on its
++// packet unchanged, and packets come out in input order: the encoder has no B-frame support here.
++#define NVMPI_A53_QUEUE_SIZE 64
++
++typedef struct {
++	int64_t ts;
++	void *sei;
++	size_t sei_size;
++}nvmpiA53Entry;
++
+ typedef struct {
+ 	const AVClass *class;
+ 	nvmpictx* ctx;
+@@ -44,8 +57,13 @@ typedef struct {
+ 	int level;
+ 	int rc;
+ 	int preset;
++	int a53_cc;
+ 	int encoder_flushing;
+ 	AVFrame *frame; //tmp frame
++	AVBSFContext *vui_bsf;
++	nvmpiA53Entry a53[NVMPI_A53_QUEUE_SIZE];
++	int a53_head;
++	int a53_count;
+ }nvmpiEncodeContext;
+ 
+ nvPacket* nvmpienc_nvPacket_alloc(AVCodecContext *avctx, int bufSize);
+@@ -139,11 +157,175 @@ int nvmpienc_deinitPktPool(AVCodecContext *avctx)
+ 	return 0;
+ }
+ 
++// The sample aspect ratio and colour description, written into the SPS by h264_metadata. The
++// encoder's own VUI writer cannot be told the colorimetry and labels every picture BT.601 with
++// reserved primaries and transfer, so it stays off. Colour that the frames do not state is left
++// unstated, as libx264 does.
++static int nvmpienc_init_vui(AVCodecContext *avctx)
++{
++	nvmpiEncodeContext *nvmpi_context = avctx->priv_data;
++	const AVBitStreamFilter *filter = av_bsf_get_by_name("h264_metadata");
++	AVBSFContext *bsf;
++	int ret;
++
++	if(avctx->codec->id != AV_CODEC_ID_H264 || !filter)
++		return 0;
++	if((ret = av_bsf_alloc(filter, &bsf)) < 0)
++		return ret;
++	bsf->par_in->codec_type = AVMEDIA_TYPE_VIDEO;
++	bsf->par_in->codec_id = AV_CODEC_ID_H264;
++	bsf->time_base_in = avctx->time_base;
++	if(avctx->sample_aspect_ratio.num > 0 && avctx->sample_aspect_ratio.den > 0)
++		av_opt_set_q(bsf->priv_data, "sample_aspect_ratio", avctx->sample_aspect_ratio, 0);
++	if(avctx->color_primaries != AVCOL_PRI_UNSPECIFIED)
++		av_opt_set_int(bsf->priv_data, "colour_primaries", avctx->color_primaries, 0);
++	if(avctx->color_trc != AVCOL_TRC_UNSPECIFIED)
++		av_opt_set_int(bsf->priv_data, "transfer_characteristics", avctx->color_trc, 0);
++	if(avctx->colorspace != AVCOL_SPC_UNSPECIFIED)
++		av_opt_set_int(bsf->priv_data, "matrix_coefficients", avctx->colorspace, 0);
++	if(avctx->color_range != AVCOL_RANGE_UNSPECIFIED)
++		av_opt_set_int(bsf->priv_data, "video_full_range_flag", avctx->color_range == AVCOL_RANGE_JPEG, 0);
++	// With a global header the SPS lives only in the extradata, so that gets rewritten too.
++	if(avctx->extradata_size)
++	{
++		bsf->par_in->extradata = av_mallocz(avctx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
++		if(!bsf->par_in->extradata)
++		{
++			av_bsf_free(&bsf);
++			return AVERROR(ENOMEM);
++		}
++		memcpy(bsf->par_in->extradata, avctx->extradata, avctx->extradata_size);
++		bsf->par_in->extradata_size = avctx->extradata_size;
++	}
++	if((ret = av_bsf_init(bsf)) < 0)
++	{
++		av_bsf_free(&bsf);
++		return ret;
++	}
++	if(avctx->extradata_size && bsf->par_out->extradata_size)
++	{
++		uint8_t *extradata = av_mallocz(bsf->par_out->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
++		if(!extradata)
++		{
++			av_bsf_free(&bsf);
++			return AVERROR(ENOMEM);
++		}
++		memcpy(extradata, bsf->par_out->extradata, bsf->par_out->extradata_size);
++		av_freep(&avctx->extradata);
++		avctx->extradata = extradata;
++		avctx->extradata_size = bsf->par_out->extradata_size;
++	}
++	nvmpi_context->vui_bsf = bsf;
++	return 0;
++}
++
++static void nvmpienc_a53_pop(nvmpiEncodeContext *nvmpi_context)
++{
++	av_freep(&nvmpi_context->a53[nvmpi_context->a53_head].sei);
++	nvmpi_context->a53_head = (nvmpi_context->a53_head + 1) % NVMPI_A53_QUEUE_SIZE;
++	nvmpi_context->a53_count--;
++}
++
++static void nvmpienc_a53_push(nvmpiEncodeContext *nvmpi_context, int64_t ts, void *sei, size_t sei_size)
++{
++	nvmpiA53Entry *e;
++
++	if(nvmpi_context->a53_count == NVMPI_A53_QUEUE_SIZE)
++		nvmpienc_a53_pop(nvmpi_context);
++	e = &nvmpi_context->a53[(nvmpi_context->a53_head + nvmpi_context->a53_count) % NVMPI_A53_QUEUE_SIZE];
++	e->ts = ts;
++	e->sei = sei;
++	e->sei_size = sei_size;
++	nvmpi_context->a53_count++;
++}
++
++// Insert the captions queued for this packet's frame as an SEI NAL unit (user data registered by
++// ITU-T T.35, the way libx264 and NVENC carry them) ahead of the picture's first slice.
++static int nvmpienc_a53_attach(nvmpiEncodeContext *nvmpi_context, AVPacket *pkt, int64_t ts)
++{
++	nvmpiA53Entry *e;
++	uint8_t *rbsp = NULL, *nal = NULL;
++	size_t n = 0, m = 0, s, j, rbsp_max;
++	int i, pos = -1, zeros = 0, old_size, ret = 0;
++
++	// Anything older than this packet belongs to a frame the encoder never returned.
++	while(nvmpi_context->a53_count && nvmpi_context->a53[nvmpi_context->a53_head].ts < ts)
++		nvmpienc_a53_pop(nvmpi_context);
++	if(!nvmpi_context->a53_count || nvmpi_context->a53[nvmpi_context->a53_head].ts != ts)
++		return 0;
++	e = &nvmpi_context->a53[nvmpi_context->a53_head];
++
++	for(i = 0; i + 3 < pkt->size; i++)
++	{
++		if(pkt->data[i] == 0 && pkt->data[i + 1] == 0 && pkt->data[i + 2] == 1)
++		{
++			int type = pkt->data[i + 3] & 0x1f;
++			if(type == 1 || type == 5)
++			{
++				pos = (i > 0 && pkt->data[i - 1] == 0) ? i - 1 : i;
++				break;
++			}
++			i += 2;
++		}
++	}
++	if(pos < 0)
++		goto end;
++
++	// sei_message(): payload type 4, payload size, payload; then the rbsp stop bit.
++	rbsp_max = e->sei_size + e->sei_size / 255 + 3;
++	rbsp = av_malloc(rbsp_max);
++	nal = av_malloc(5 + rbsp_max * 3 / 2 + 1);
++	if(!rbsp || !nal)
++	{
++		ret = AVERROR(ENOMEM);
++		goto end;
++	}
++	rbsp[n++] = 4;
++	for(s = e->sei_size; s >= 255; s -= 255)
++		rbsp[n++] = 255;
++	rbsp[n++] = s;
++	memcpy(rbsp + n, e->sei, e->sei_size);
++	n += e->sei_size;
++	rbsp[n++] = 0x80;
++
++	nal[m++] = 0;
++	nal[m++] = 0;
++	nal[m++] = 0;
++	nal[m++] = 1;
++	nal[m++] = 6; // nal_ref_idc 0, nal_unit_type 6: SEI
++	for(j = 0; j < n; j++)
++	{
++		if(zeros >= 2 && rbsp[j] <= 3)
++		{
++			nal[m++] = 3; // emulation_prevention_three_byte
++			zeros = 0;
++		}
++		nal[m++] = rbsp[j];
++		zeros = rbsp[j] ? 0 : zeros + 1;
++	}
++
++	old_size = pkt->size;
++	if((ret = av_grow_packet(pkt, m)) < 0)
++		goto end;
++	memmove(pkt->data + pos + m, pkt->data + pos, old_size - pos);
++	memcpy(pkt->data + pos, nal, m);
++
++end:
++	av_free(rbsp);
++	av_free(nal);
++	nvmpienc_a53_pop(nvmpi_context);
++	return ret;
++}
++
+ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
+ {
+ 	nvmpiEncodeContext * nvmpi_context = avctx->priv_data;
+ 
+ 	nvEncParam param={0};
++	int ret;
++
++	if((ret = nvmpi_load(avctx)) < 0)
++		return ret;
+ 
+ 	param.width=avctx->width;
+ 	param.height=avctx->height;
+@@ -206,7 +388,13 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
+ 
+ 		nvmpi_context->ctx = nvmpi_create_encoder(&param);
+ 		_ctx = nvmpi_context->ctx;
+-		//TODO error handling. if(!_ctx)
++		if(!_ctx)
++		{
++			av_freep(&dst[0]);
++			av_frame_free(&nvmpi_context->frame);
++			av_log(avctx, AV_LOG_ERROR, "Failed to create the encoder\n");
++			return AVERROR_EXTERNAL;
++		}
+ 		nvmpienc_initPktPool(avctx,nvmpi_context->packet_pool_size);
+ 		i=0;
+ 		_nvframe.timestamp=0;
+@@ -300,11 +488,16 @@ static av_cold int nvmpi_encode_init(AVCodecContext *avctx)
+ 	}
+ 	//else TODO
+ 	
+-	if(nvmpi_context->ctx)
++	if(!nvmpi_context->ctx)
+ 	{
+-		nvmpienc_initPktPool(avctx,nvmpi_context->packet_pool_size);
++		av_frame_free(&nvmpi_context->frame);
++		av_log(avctx, AV_LOG_ERROR, "Failed to create the encoder\n");
++		return AVERROR_EXTERNAL;
+ 	}
+-	//TODO error handling. if(!nvmpi_context->ctx)
++	nvmpienc_initPktPool(avctx,nvmpi_context->packet_pool_size);
++
++	if((ret = nvmpienc_init_vui(avctx)) < 0)
++		av_log(avctx, AV_LOG_WARNING, "Could not set up the VUI: the aspect ratio and colour description will be missing\n");
+ 
+ 	return 0;
+ }
+@@ -340,6 +533,16 @@ static int ff_nvmpi_send_frame(AVCodecContext *avctx,const AVFrame *frame)
+ 
+ 		if(res<0)
+ 			return res;
++
++		if(nvmpi_context->a53_cc && avctx->codec->id == AV_CODEC_ID_H264)
++		{
++			void *sei = NULL;
++			size_t sei_size = 0;
++			if(ff_alloc_a53_sei(frame, 0, &sei, &sei_size) < 0)
++				av_log(avctx, AV_LOG_WARNING, "Not enough memory for closed captions, skipping\n");
++			else if(sei)
++				nvmpienc_a53_push(nvmpi_context, _nvframe.timestamp, sei, sei_size);
++		}
+ 	}
+ 	else
+ 	{
+@@ -371,6 +574,18 @@ static int ff_nvmpi_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
+ 	av_shrink_packet(aPkt, nPkt->payload_size);
+ 	if(nPkt->flags& AV_PKT_FLAG_KEY) aPkt->flags = AV_PKT_FLAG_KEY;
+ 	av_packet_move_ref(pkt, aPkt);
++
++	if(nvmpi_context->a53_count && nvmpienc_a53_attach(nvmpi_context, pkt, (int64_t)nPkt->pts) < 0)
++		av_log(avctx, AV_LOG_WARNING, "Could not add closed captions to a packet\n");
++
++	// h264_metadata gives back exactly one packet for each one it is given.
++	if(nvmpi_context->vui_bsf &&
++	   ((res = av_bsf_send_packet(nvmpi_context->vui_bsf, pkt)) < 0 ||
++	    (res = av_bsf_receive_packet(nvmpi_context->vui_bsf, pkt)) < 0))
++	{
++		av_log(avctx, AV_LOG_ERROR, "Could not write the VUI\n");
++		return res;
++	}
+ 	
+ 	if(nvmpienc_nvPacket_reset(nPkt, avctx, NVMPI_ENC_CHUNK_SIZE))
+ 	{
+@@ -445,6 +660,16 @@ static int ff_nvmpi_receive_packet_async(AVCodecContext *avctx, AVPacket *pkt)
+ static av_cold int nvmpi_encode_close(AVCodecContext *avctx)
+ {
+ 	nvmpiEncodeContext *nvmpi_context = avctx->priv_data;
++
++	while(nvmpi_context->a53_count)
++		nvmpienc_a53_pop(nvmpi_context);
++	av_bsf_free(&nvmpi_context->vui_bsf);
++
++	if(!nvmpi_context->ctx)
++	{
++		av_frame_free(&nvmpi_context->frame);
++		return 0;
++	}
+ 	
+ 	//drain encoder
+ 	{
+@@ -538,6 +763,7 @@ static const AVOption options[] = {
+ 	{ "medium",          "",                        0,                    AV_OPT_TYPE_CONST, { .i64 = 3 },            0, 0, VE, "preset" },
+ 	{ "fast",            "",                        0,                    AV_OPT_TYPE_CONST, { .i64 = 2 },            0, 0, VE, "preset" },
+ 	{ "ultrafast",       "",                        0,                    AV_OPT_TYPE_CONST, { .i64 = 1 },            0, 0, VE, "preset" },
++	{ "a53cc",           "Use A53 Closed Captions (if available)", OFFSET(a53_cc), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE },
+ 	{ NULL }
+ };
+ 
+diff --git a/ffmpeg_dev/common/libavcodec/nvmpi_load.h b/ffmpeg_dev/common/libavcodec/nvmpi_load.h
+new file mode 100644
+index 0000000..57d133f
+--- /dev/null
++++ b/ffmpeg_dev/common/libavcodec/nvmpi_load.h
+@@ -0,0 +1,81 @@
++/*
++ * libnvmpi is opened when an nvmpi codec is, rather than linked. The L4T libraries behind it will
++ * not load without the Jetson's devices: as a link-time dependency they would stop every ffmpeg
++ * command from starting, software-only ones included, wherever the encoder is out of reach.
++ */
++#ifndef AVCODEC_NVMPI_LOAD_H
++#define AVCODEC_NVMPI_LOAD_H
++
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <nvmpi.h>
++#include "libavutil/error.h"
++#include "libavutil/log.h"
++
++typedef struct NvmpiFunctions {
++	nvmpictx* (*create_decoder)(nvDecParam* param);
++	int (*decoder_put_packet)(nvmpictx* ctx, nvPacket* packet);
++	int (*decoder_get_frame)(nvmpictx* ctx, nvFrame* frame, bool wait);
++	int (*decoder_close)(nvmpictx* ctx);
++	nvmpictx* (*create_encoder)(nvEncParam* param);
++	int (*encoder_put_frame)(nvmpictx* ctx, nvFrame* frame);
++	int (*encoder_get_packet)(nvmpictx* ctx, nvPacket** packet);
++	int (*encoder_dqEmptyPacket)(nvmpictx* ctx, nvPacket** packet);
++	void (*encoder_qEmptyPacket)(nvmpictx* ctx, nvPacket* packet);
++	int (*encoder_close)(nvmpictx* ctx);
++} NvmpiFunctions;
++
++static NvmpiFunctions nvmpi_fn;
++static pthread_once_t nvmpi_fn_once = PTHREAD_ONCE_INIT;
++static char nvmpi_fn_error[512];
++
++static void nvmpi_fn_open(void)
++{
++	void *lib = dlopen("libnvmpi.so.1", RTLD_NOW | RTLD_LOCAL);
++
++	if (!lib) {
++		snprintf(nvmpi_fn_error, sizeof(nvmpi_fn_error), "%s", dlerror());
++		return;
++	}
++#define NVMPI_SYM(field, name) \
++	if (!(*(void **)&nvmpi_fn.field = dlsym(lib, name))) { \
++		snprintf(nvmpi_fn_error, sizeof(nvmpi_fn_error), "libnvmpi.so.1 has no %s", name); \
++		return; \
++	}
++	NVMPI_SYM(create_decoder, "nvmpi_create_decoder")
++	NVMPI_SYM(decoder_put_packet, "nvmpi_decoder_put_packet")
++	NVMPI_SYM(decoder_get_frame, "nvmpi_decoder_get_frame")
++	NVMPI_SYM(decoder_close, "nvmpi_decoder_close")
++	NVMPI_SYM(create_encoder, "nvmpi_create_encoder")
++	NVMPI_SYM(encoder_put_frame, "nvmpi_encoder_put_frame")
++	NVMPI_SYM(encoder_get_packet, "nvmpi_encoder_get_packet")
++	NVMPI_SYM(encoder_dqEmptyPacket, "nvmpi_encoder_dqEmptyPacket")
++	NVMPI_SYM(encoder_qEmptyPacket, "nvmpi_encoder_qEmptyPacket")
++	NVMPI_SYM(encoder_close, "nvmpi_encoder_close")
++#undef NVMPI_SYM
++}
++
++// Call before anything else in a codec's init. 0 once the library is usable.
++static int nvmpi_load(void *logctx)
++{
++	pthread_once(&nvmpi_fn_once, nvmpi_fn_open);
++	if (nvmpi_fn_error[0]) {
++		av_log(logctx, AV_LOG_ERROR, "Cannot load libnvmpi: %s\n", nvmpi_fn_error);
++		return AVERROR(ENOSYS);
++	}
++	return 0;
++}
++
++#define nvmpi_create_decoder        nvmpi_fn.create_decoder
++#define nvmpi_decoder_put_packet    nvmpi_fn.decoder_put_packet
++#define nvmpi_decoder_get_frame     nvmpi_fn.decoder_get_frame
++#define nvmpi_decoder_close         nvmpi_fn.decoder_close
++#define nvmpi_create_encoder        nvmpi_fn.create_encoder
++#define nvmpi_encoder_put_frame     nvmpi_fn.encoder_put_frame
++#define nvmpi_encoder_get_packet    nvmpi_fn.encoder_get_packet
++#define nvmpi_encoder_dqEmptyPacket nvmpi_fn.encoder_dqEmptyPacket
++#define nvmpi_encoder_qEmptyPacket  nvmpi_fn.encoder_qEmptyPacket
++#define nvmpi_encoder_close         nvmpi_fn.encoder_close
++
++#endif /* AVCODEC_NVMPI_LOAD_H */
+diff --git a/ffpatch.sh b/ffpatch.sh
+index cee2c35..f8d128d 100755
+--- a/ffpatch.sh
++++ b/ffpatch.sh
+@@ -83,14 +83,14 @@ fi
+ #add nvmpi avc/h264 deps. insert before h264_nvenc_encoder_deps="nvenc"
+ if ! grep -q 'h264_nvmpi_encoder_deps' "$BKP_FILE_CONFIGURE"; then
+ 	cp "$BKP_FILE_CONFIGURE" "$BKP_FILE_CONFIGURE.1"
+-	sed -i '/h264_nvenc_encoder_deps="nvenc"/i h264_nvmpi_encoder_deps="nvmpi"\nh264_nvmpi_decoder_deps="nvmpi"\nh264_nvmpi_decoder_select="h264_mp4toannexb_bsf"' "$BKP_FILE_CONFIGURE"
++	sed -i '/h264_nvenc_encoder_deps="nvenc"/i h264_nvmpi_encoder_deps="nvmpi"\nh264_nvmpi_encoder_select="atsc_a53 h264_metadata_bsf"\nh264_nvmpi_decoder_deps="nvmpi"\nh264_nvmpi_decoder_select="h264_mp4toannexb_bsf"' "$BKP_FILE_CONFIGURE"
+ 	if cmp "$BKP_FILE_CONFIGURE" "$BKP_FILE_CONFIGURE.1"; then return 1; fi;
+ fi
+ 
+ #add nvmpi hevc/h265 deps. insert before hevc_nvenc_encoder_deps="nvenc"
+ if ! grep -q 'hevc_nvmpi_encoder_deps' "$BKP_FILE_CONFIGURE"; then
+ 	cp "$BKP_FILE_CONFIGURE" "$BKP_FILE_CONFIGURE.1"
+-	sed -i '/hevc_nvenc_encoder_deps="nvenc"/i hevc_nvmpi_encoder_deps="nvmpi"\nhevc_nvmpi_decoder_deps="nvmpi"\nhevc_nvmpi_decoder_select="hevc_mp4toannexb_bsf"' "$BKP_FILE_CONFIGURE"
++	sed -i '/hevc_nvenc_encoder_deps="nvenc"/i hevc_nvmpi_encoder_deps="nvmpi"\nhevc_nvmpi_encoder_select="atsc_a53"\nhevc_nvmpi_decoder_deps="nvmpi"\nhevc_nvmpi_decoder_select="hevc_mp4toannexb_bsf"' "$BKP_FILE_CONFIGURE"
+ 	if cmp "$BKP_FILE_CONFIGURE" "$BKP_FILE_CONFIGURE.1"; then return 1; fi;
+ fi
+ 
+@@ -125,7 +125,7 @@ fi
+ #insert before enabled libx264 line.
+ if ! grep -q 'enabled nvmpi' "$BKP_FILE_CONFIGURE"; then
+ 	cp "$BKP_FILE_CONFIGURE" "$BKP_FILE_CONFIGURE.1"
+-	sed -i '/enabled libx264/i enabled nvmpi		  && require_pkg_config nvmpi nvmpi nvmpi.h nvmpi_create_decoder' "$BKP_FILE_CONFIGURE"
++	sed -i '/enabled libx264/i enabled nvmpi		  && require_pkg_config nvmpi nvmpi nvmpi.h nvmpi_create_decoder && nvmpi_extralibs="$libdl_extralibs"' "$BKP_FILE_CONFIGURE"
+ 	if cmp "$BKP_FILE_CONFIGURE" "$BKP_FILE_CONFIGURE.1"; then return 1; fi;
+ fi
+ 
+@@ -247,6 +247,7 @@ cp "$BKP_FILE_LIBAVCODEC_ALLCODECSC" "$FF_FILE_LIBAVCODEC_ALLCODECSC"
+ #copy nvmpi enc and dec files to ffmpeg libavcodec dir
+ cp ffmpeg_dev/common/libavcodec/nvmpi_dec.c ${FF_DIR_LIBAVCODEC}"/nvmpi_dec.c"
+ cp ffmpeg_dev/common/libavcodec/nvmpi_enc.c ${FF_DIR_LIBAVCODEC}"/nvmpi_enc.c"
++cp ffmpeg_dev/common/libavcodec/nvmpi_load.h ${FF_DIR_LIBAVCODEC}"/nvmpi_load.h"
+ 
+ echo "Success!"
+ 
+diff --git a/src/nvmpi_enc.cpp b/src/nvmpi_enc.cpp
+index 8300dbc..bf3ac6a 100644
+--- a/src/nvmpi_enc.cpp
++++ b/src/nvmpi_enc.cpp
+@@ -334,7 +334,17 @@ nvmpictx* nvmpi_create_encoder(nvEncParam* param)
+ 	{
+ 		ctx->enc = NvVideoEncoder::createVideoEncoder("enc0", O_NONBLOCK);
+ 	}
+-	TEST_ERROR(!ctx->enc, "Could not create encoder",ret);
++	// Without the device there is nothing to configure: carrying on would dereference NULL.
++	if(!ctx->enc)
++	{
++		cerr << "[libnvmpi][E]: Could not create encoder (is /dev/nvhost-msenc available?)" << endl;
++#if (OUTPLANE_MEMTYPE == OUTPLANE_MEMTYPE_DMA)
++		delete[] ctx->output_plane_fd;
++#endif
++		delete ctx->pktPool;
++		delete ctx;
++		return NULL;
++	}
+ 
+ 	ret = ctx->enc->setCapturePlaneFormat(ctx->encoder_pixfmt, ctx->width,ctx->height, NVMPI_ENC_CHUNK_SIZE);
+ 

@@ -78,6 +78,15 @@ public sealed class StreamManager : IDisposable
     /// </summary>
     private readonly string _x264Preset = Env("TABLOWEB_X264_PRESET", "veryfast");
 
+    /// <summary>
+    /// The software deinterlacer, shared with <see cref="MosaicManager"/>: `yadif` (the default) or
+    /// `bwdif`. Mode 0:-1:1 either way — one frame out per frame in, and only frames flagged
+    /// interlaced are touched, so progressive channels pass through untouched.
+    /// </summary>
+    public static readonly string DeinterlaceFilter =
+        (Env("TABLOWEB_DEINTERLACER", "yadif").Equals("bwdif", StringComparison.OrdinalIgnoreCase)
+            ? "bwdif" : "yadif") + "=0:-1:1";
+
 
     /// <summary>
     /// On the local network (or a VPN into it, which is the same house by another road) there is
@@ -87,6 +96,7 @@ public sealed class StreamManager : IDisposable
     /// </summary>
     public static readonly Quality LocalQuality =
         new(Cq: Env("TABLOWEB_CQ", "30"), Crf: Env("TABLOWEB_CRF", "22"),
+            Bitrate: Env("TABLOWEB_BITRATE", "4M"),
             MaxRate: Env("TABLOWEB_MAXRATE", "6M"), BufSize: "12M", AudioRate: "160k");
 
     /// <summary>
@@ -97,6 +107,7 @@ public sealed class StreamManager : IDisposable
     /// </summary>
     public static readonly Quality RemoteQuality =
         new(Cq: Env("TABLOWEB_REMOTE_CQ", "34"), Crf: Env("TABLOWEB_REMOTE_CRF", "26"),
+            Bitrate: Env("TABLOWEB_REMOTE_BITRATE", "1500k"),
             MaxRate: Env("TABLOWEB_REMOTE_MAXRATE", "2500k"), BufSize: "5M", AudioRate: "128k");
 
     private static string Env(string key, string fallback) =>
@@ -144,7 +155,9 @@ public sealed class StreamManager : IDisposable
     /// nearly triple what libx264 produced for the same picture. cq 30 measures at ~3.2 Mbps
     /// average on a 720p60 channel, letting quality drive the bitrate while maxrate still catches
     /// the spikes. `-b:v 0` is what makes the quality target apply at all. VA-API drivers vary a
-    /// lot in what they accept, so it gets constant-quality with a rate cap and no B-frames.
+    /// lot in what they accept, so it gets constant-quality with a rate cap and no B-frames. A
+    /// Jetson's encoder (nvmpi) has no quality target at all, so it gets an average bitrate with
+    /// maxrate as the ceiling.
     ///
     /// <paramref name="gopSize"/> is the keyframe interval: every HLS segment has to start on one,
     /// so it must divide into the segment length. Does NOT include -pix_fmt — that is the caller's
@@ -164,6 +177,15 @@ public sealed class StreamManager : IDisposable
                 "-rc", "vbr", "-cq", quality.Cq, "-b:v", "0",
                 "-maxrate", quality.MaxRate, "-bufsize", quality.BufSize,
                 "-profile:v", "high", "-g", gopSize.ToString(), "-bf", "2"
+            ],
+            // No B-frames: nvmpi stamps every packet dts = pts, which reordered frames would break.
+            // Level 4.1 because nvmpi otherwise signals 5.1, which some TV browsers refuse to play.
+            VideoEncoder.Jetson =>
+            [
+                "-c:v", "h264_nvmpi", "-profile:v", "high", "-level", "4.1",
+                "-rc", "vbr", "-b:v", quality.Bitrate,
+                "-maxrate", quality.MaxRate, "-bufsize", quality.BufSize,
+                "-g", gopSize.ToString(), "-bf", "0"
             ],
             _ =>
             [
@@ -214,6 +236,7 @@ public sealed class StreamManager : IDisposable
     {
         _hasReadrate = DetectOptions();
         _encoder = DetectEncoder();
+        _log.LogInformation("Deinterlacing with {Filter}", DeinterlaceFilter);
         if (FfmpegSetup.MajorVersion(_ffmpeg) is >= 9)
             _log.LogWarning("ffmpeg {Path} is version 9 or later, which runs multi-view at about half speed " +
                             "when the panes carry audio. ffmpeg {Pinned} is known to keep up.", _ffmpeg, FfmpegSetup.PinnedVersion);
@@ -256,10 +279,11 @@ public sealed class StreamManager : IDisposable
     ///
     /// Software x264 costs about two cores for one 720p60 channel; a GPU costs a rounding error.
     /// But a GPU is not something to assume: TABLOWEB_ENCODER chooses between
-    ///   auto   try NVIDIA, then VA-API, then fall back to software (the default)
-    ///   cpu    software only — the right answer on any machine without a usable GPU
-    ///   nvenc  NVIDIA NVENC
-    ///   vaapi  VA-API, which is Intel Quick Sync and AMD on Linux
+    ///   auto    try NVIDIA, then VA-API, then a Jetson, then fall back to software (the default)
+    ///   cpu     software only — the right answer on any machine without a usable GPU
+    ///   nvenc   NVIDIA NVENC
+    ///   vaapi   VA-API, which is Intel Quick Sync and AMD on Linux
+    ///   jetson  an NVIDIA Jetson's encoder, through the L4T Multimedia API (h264_nvmpi)
     ///
     /// Each candidate is decided by actually encoding a few frames. An encoder appearing in
     /// `ffmpeg -encoders` says nothing about a driver being loaded, a card being reachable from
@@ -287,12 +311,19 @@ public sealed class StreamManager : IDisposable
                     choice, vaapiError);
                 return VideoEncoder.Software;
 
+            case "jetson" or "nvmpi" or "l4t":
+                if (TestEncode(VideoEncoder.Jetson, out var jetsonError)) return Announce(VideoEncoder.Jetson);
+                _log.LogError("TABLOWEB_ENCODER={Choice} but the test encode failed; using libx264 instead: {Error}",
+                    choice, jetsonError);
+                return VideoEncoder.Software;
+
             default:
                 if (TestEncode(VideoEncoder.Nvenc, out var whyNotNvenc)) return Announce(VideoEncoder.Nvenc);
                 if (TestEncode(VideoEncoder.Vaapi, out var whyNotVaapi)) return Announce(VideoEncoder.Vaapi);
+                if (TestEncode(VideoEncoder.Jetson, out var whyNotJetson)) return Announce(VideoEncoder.Jetson);
                 _log.LogInformation(
-                    "No usable GPU encoder; encoding in software (libx264, preset {Preset}). NVENC: {Nvenc} VA-API: {Vaapi}",
-                    _x264Preset, whyNotNvenc, whyNotVaapi);
+                    "No usable GPU encoder; encoding in software (libx264, preset {Preset}). NVENC: {Nvenc} VA-API: {Vaapi} Jetson: {Jetson}",
+                    _x264Preset, whyNotNvenc, whyNotVaapi, whyNotJetson);
                 return VideoEncoder.Software;
         }
     }
@@ -302,6 +333,8 @@ public sealed class StreamManager : IDisposable
         if (encoder == VideoEncoder.Nvenc)
             _log.LogInformation("Encoding on the GPU (h264_nvenc, CUDA_VISIBLE_DEVICES={Gpu}){Decode}",
                 _gpu ?? "PCI device 0", _hwDecode ? ", decoding on the GPU too" : "");
+        else if (encoder == VideoEncoder.Jetson)
+            _log.LogInformation("Encoding on the Jetson's video encoder (h264_nvmpi)");
         else
             _log.LogInformation("Encoding on the GPU (h264_vaapi via {Device})", _vaapiDevice);
         return encoder;
@@ -316,9 +349,12 @@ public sealed class StreamManager : IDisposable
             var args = new List<string> { "-hide_banner", "-loglevel", "error", "-nostdin" };
             if (encoder == VideoEncoder.Vaapi) args.AddRange(["-vaapi_device", _vaapiDevice]);
             args.AddRange(["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-frames:v", "30"]);
-            args.AddRange(encoder == VideoEncoder.Nvenc
-                ? ["-c:v", "h264_nvenc", "-gpu", "0"]
-                : ["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi"]);
+            args.AddRange(encoder switch
+            {
+                VideoEncoder.Nvenc => ["-c:v", "h264_nvenc", "-gpu", "0"],
+                VideoEncoder.Jetson => ["-pix_fmt", "yuv420p", "-c:v", "h264_nvmpi"],
+                _ => ["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi"]
+            });
             args.AddRange(["-f", "null", "-"]);
 
             var psi = new ProcessStartInfo(_ffmpeg)
@@ -327,11 +363,18 @@ public sealed class StreamManager : IDisposable
             if (encoder == VideoEncoder.Nvenc) ApplyGpuEnvironment(psi);
 
             using var p = Process.Start(psi)!;
-            var stderr = p.StandardError.ReadToEnd();
-            p.WaitForExit(30_000);
+            // Read both pipes while waiting, so a hung encoder costs the timeout rather than the startup.
+            var stderrTask = p.StandardError.ReadToEndAsync();
+            _ = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(30_000))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                error = "the test encode did not finish within 30 seconds";
+                return false;
+            }
 
-            if (p.HasExited && p.ExitCode == 0) return true;
-            error = FirstLine(stderr);
+            if (p.ExitCode == 0) return true;
+            error = FirstLine(stderrTask.GetAwaiter().GetResult());
             return false;
         }
         catch (Exception ex)
@@ -486,8 +529,8 @@ public sealed class StreamManager : IDisposable
 
     /// <summary>
     /// The filter chain: deinterlace, optionally shrink, and get the frames wherever the encoder
-    /// needs them. Broadcast is usually interlaced, and yadif's mode 0:-1:1 only touches the
-    /// frames that say they are — progressive channels pass through untouched.
+    /// needs them. Broadcast is usually interlaced, and the deinterlacer's mode 0:-1:1 only touches
+    /// the frames that say they are — progressive channels pass through untouched.
     /// </summary>
     private string VideoFilters()
     {
@@ -497,7 +540,7 @@ public sealed class StreamManager : IDisposable
         if (Nvenc && _hwDecode)
             return _maxHeight > 0 ? $"yadif_cuda=0:-1:1,scale_cuda=-2:{_maxHeight}" : "yadif_cuda=0:-1:1";
 
-        var chain = "yadif=0:-1:1";
+        var chain = DeinterlaceFilter;
         // Only ever downwards: scaling a 480i channel up to 720 would cost more and show nothing.
         // The comma inside min() has to be escaped or ffmpeg reads it as the next filter.
         if (_maxHeight > 0) chain += $",scale=-2:min(ih\\,{_maxHeight})";
@@ -557,8 +600,8 @@ public sealed class StreamManager : IDisposable
 
         // Forcing a pixel format would pull frames the GPU already holds back into system memory,
         // undoing the point of keeping them there; the software path wants it pinned for browser
-        // compatibility.
-        if (_encoder == VideoEncoder.Software || (Nvenc && !_hwDecode))
+        // compatibility, and nvmpi takes nothing else.
+        if (_encoder is VideoEncoder.Software or VideoEncoder.Jetson || (Nvenc && !_hwDecode))
             args.AddRange(["-pix_fmt", "yuv420p"]);
 
         args.AddRange([
@@ -686,10 +729,13 @@ public sealed class StreamManager : IDisposable
 }
 
 /// <summary>Which video encoder the transcodes use, decided once at startup by a test encode.</summary>
-public enum VideoEncoder { Software, Nvenc, Vaapi }
+public enum VideoEncoder { Software, Nvenc, Vaapi, Jetson }
 
-/// <summary>Encoder settings for one class of viewer. See the profiles on StreamManager.</summary>
-public sealed record Quality(string Cq, string Crf, string MaxRate, string BufSize, string AudioRate);
+/// <summary>
+/// Encoder settings for one class of viewer. See the profiles on StreamManager. Bitrate is the
+/// average a Jetson encodes at; the others aim at a quality (Cq, Crf) and only use MaxRate.
+/// </summary>
+public sealed record Quality(string Cq, string Crf, string Bitrate, string MaxRate, string BufSize, string AudioRate);
 
 public sealed class StreamSession
 {

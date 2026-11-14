@@ -109,6 +109,13 @@ progress, most often, which multi-view deliberately does not interrupt. Check wh
 or pick fewer panes. If channels from one transmitter all fail while others tune, that is
 reception rather than tuners: see [channels that will not play](#channels-that-will-not-play).
 
+**"The mosaic transcoder stopped on startup … Server returned 404 Not Found."**
+Seen on a two-tuner Tablo (4G DUAL) when multi-view was started straight from live TV, and not
+when it was started with nothing playing. Stopping a live stream does not hand its tuner back at
+once: the DVR lets go of it only after nothing has asked for its segments for a while. So the
+panes are tuned while a tuner is still taken, and one pane's playlist is gone by the time the
+transcode opens it. Start multi-view with nothing playing, or a minute after closing live TV.
+
 **The picture starts muted.**
 By design. Mobile browsers refuse to autoplay video with sound — `play()` is simply rejected and
 the picture never appears — so the mosaic starts muted and the first tap, click or arrow key

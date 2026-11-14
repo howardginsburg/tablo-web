@@ -64,6 +64,64 @@ With more than one card, set `TABLOWEB_GPU` to a UUID from `nvidia-smi -L`. Not 
 orders devices by capability by default, so an index can select a different card from the one you
 meant, and quietly take an encoder away from whatever else was using it.
 
+## NVIDIA Jetson
+
+A Jetson has NVIDIA's video encoder but not the desktop driver stack, so the NVIDIA overlay above
+does not apply: `h264_nvenc` needs CUDA's video SDK, and a Jetson's encoder is reached through the
+L4T Multimedia API instead. `Dockerfile.jetson` builds ffmpeg with
+[jetson-ffmpeg](https://github.com/Keylost/jetson-ffmpeg)'s `h264_nvmpi` encoder for that, patched
+to keep closed captions, the aspect ratio and the colour description (see
+[jetson/patches](../jetson/patches/README.md)).
+The L4T libraries and device nodes are not in the image: the NVIDIA container runtime mounts the
+host's when the container starts, so the image follows whatever L4T the host has.
+
+Built and measured on a Jetson AGX Xavier with JetPack 5.1 (L4T R35.6), which installs the NVIDIA
+container runtime. Other JetPack 5 Jetsons with a hardware encoder may work the same way, untested.
+
+```bash
+git clone https://github.com/ksaye/tablo-web.git
+cd tablo-web
+cp .env.example .env      # then set TABLOWEB_DATA_DIR and TZ
+sudo mkdir -p /srv/tablo-web/config /srv/tablo-web/scratch
+sudo chown -R 1000:1000 /srv/tablo-web && sudo chmod 700 /srv/tablo-web/config
+docker compose up -d --build
+```
+
+`.env` names the compose files, so plain `docker compose`, run in the checkout, picks up the Jetson
+overlay. The first build compiles ffmpeg, which takes a while on a Jetson. After that only what
+changed is rebuilt, and ffmpeg only when `Dockerfile.jetson` or `jetson/patches/` change, so most
+[updates](#updating) take minutes.
+
+Confirm it took:
+
+```bash
+docker compose logs | grep -i encod
+# → Encoding on the Jetson's video encoder (h264_nvmpi)
+sudo tegrastats    # while something is playing: NVENC appears, with its clock
+```
+
+What is different from the other GPU paths:
+
+- **Only the encode is on the Jetson.** Decoding and deinterlacing stay in software:
+  `mpeg2_nvmpi` measured *more* CPU than the software decoder (it copies every frame back), loses
+  the interlaced flag so the deinterlacer cannot tell what to touch, and drops the captions.
+  `TABLOWEB_HWDECODE` does nothing here.
+- **`bwdif`, not `yadif`.** FFmpeg's `bwdif` has ARM NEON code and `yadif` has none, which halves
+  the CPU on a 1080i channel. The overlay sets `TABLOWEB_DEINTERLACER=bwdif`.
+- **A bitrate, not a quality target.** The encoder has no CQ/CRF mode, so it encodes at an average
+  of `TABLOWEB_BITRATE` (4 Mbps local, 1.5 Mbps remote) under the usual `maxrate` ceiling.
+- **Not root.** The container runs as uid 1000 with the host's `video` group (gid 44 on L4T), which
+  owns the encoder's device nodes, on a read-only root filesystem. That is why the data directory
+  has to exist, owned by 1000, before the first start.
+
+Without the runtime, or without access to the devices, the startup test encode fails and says
+why (`NvRmMemInitNvmap failed with Permission denied` means the `video` group is missing), and
+the app carries on in software. On a Jetson's CPU that is slow: x264 could not quite keep one
+1080i channel at realtime.
+
+`NUGET_SOURCE` in `.env` points the image build at a NuGet mirror or proxy feed, for where
+nuget.org is not reachable or not allowed.
+
 ## Intel Quick Sync and AMD (VA-API)
 
 ```bash

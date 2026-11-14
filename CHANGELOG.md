@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-11-13 — NVIDIA Jetson support
+
+- **`TABLOWEB_ENCODER=jetson`** encodes on a Jetson's own video encoder through the L4T
+  Multimedia API (`h264_nvmpi`), verified by the same startup test encode as the other GPUs and
+  falling back to software the same way. `auto` tries it after NVENC and VA-API. On a Jetson AGX
+  Xavier a 1080i channel costs about one core instead of four and a half, and only that way does
+  it keep up with realtime at all.
+- **`Dockerfile.jetson`, `docker-compose.jetson.yml`**: an image for JetPack 5 that builds
+  FFmpeg 8.1.3 with jetson-ffmpeg's nvmpi codecs against stubs, so the host's L4T libraries are
+  used at runtime through the NVIDIA container runtime. The container runs as uid 1000 with the
+  `video` group, on a read-only root filesystem.
+- **`jetson/patches/`**: a patch to nvmpi. The encoder now carries closed captions (A/53 SEI,
+  as libx264 and NVENC do) and writes the sample aspect ratio and colour description into the SPS
+  through FFmpeg's `h264_metadata` filter, since its own header writer labels everything BT.601.
+  libnvmpi is loaded only when an nvmpi codec is opened, so ffmpeg still starts and encodes in
+  software without the Jetson's devices.
+- **`TABLOWEB_DEINTERLACER`** chooses `yadif` (default) or `bwdif`, for live TV, recordings and
+  multi-view alike. On ARM `bwdif` is half the CPU, so the Jetson overlay uses it.
+- **`TABLOWEB_BITRATE` / `TABLOWEB_REMOTE_BITRATE`**: the average bitrate for the Jetson's encoder,
+  which has no quality target.
+- **The startup test encode can no longer hang startup.** It read ffmpeg's error output to the end
+  before its 30-second timeout applied, so an encoder that never finished would have stopped the
+  app from starting. It now kills the probe at 30 seconds and reports that instead.
+- **`.env.example`** documents the settings the Jetson compose files read. `.env` and runtime
+  state are kept out of git and out of the Docker build context.
+
 ## 2026-11-01 — Build output is no longer in the repository
 
 The `bin/` and `obj/` folders of both projects (63 files) had been committed, so every build left

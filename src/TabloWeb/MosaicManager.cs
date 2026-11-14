@@ -200,8 +200,8 @@ public sealed class MosaicManager : IDisposable
 
         // Deinterlace, always. Skipping it when -lowres is on (an earlier idea, on the theory that
         // a half-res decode hides the combing) left visible motion judder on the 1080i channels
-        // once it was on a real television rather than a phone. yadif's `deint=1` only touches
-        // frames flagged interlaced, so the 720p60 channels pass through untouched.
+        // once it was on a real television rather than a phone. The deinterlacer's `deint=1` only
+        // touches frames flagged interlaced, so the 720p60 channels pass through untouched.
         var deinterlace = Environment.GetEnvironmentVariable("TABLOWEB_MOSAIC_DEINT") is not "0";
         args.AddRange(["-filter_complex",
             BuildFilter(rects, deinterlace, session.BoxThickness, encoder == VideoEncoder.Vaapi)]);
@@ -329,7 +329,7 @@ public sealed class MosaicManager : IDisposable
         {
             var (_, _, w, h) = rects[i];
             // decrease + pad: never stretch an odd-aspect source; letterbox it inside its cell.
-            sb.Append($"[{i}:v]{(deinterlace ? "yadif=0:-1:1," : "")}fps={Fps},")
+            sb.Append($"[{i}:v]{(deinterlace ? StreamManager.DeinterlaceFilter + "," : "")}fps={Fps},")
               .Append($"scale={w}:{h}:force_original_aspect_ratio=decrease,")
               .Append($"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[p{i}];");
         }

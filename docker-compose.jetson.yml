@@ -1,0 +1,70 @@
+# NVIDIA Jetson overlay: H.264 on the Jetson's own video encoder (JetPack 5 / L4T R35).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.jetson.yml up -d --build
+#
+# Needs the NVIDIA container runtime, which JetPack installs. The image is built from
+# Dockerfile.jetson: ffmpeg with the nvmpi codecs, linked against stubs, with the real L4T libraries
+# and device nodes mounted from the host when the container starts.
+#
+# Check it took: the log says "Encoding on the Jetson's video encoder (h264_nvmpi)", and
+# `sudo tegrastats` on the host lists NVENC while something plays. If the test encode fails, the
+# app says why and carries on in software.
+#
+# The data directory comes from .env (see .env.example) and has to exist before the first start,
+# owned by the user the container runs as. docs/docker.md#nvidia-jetson has the commands.
+
+services:
+  tabloweb:
+    build:
+      context: .
+      dockerfile: Dockerfile.jetson
+      args:
+        NUGET_SOURCE: ${NUGET_SOURCE:-https://api.nuget.org/v3/index.json}
+    image: local/tablo-web:jetson
+    runtime: nvidia
+
+    # Not root. 1000 is the first user on a JetPack install, and the encoder's device nodes belong
+    # to the host's `video` group, which is 44 on L4T. Groups go by number: names inside the
+    # container mean nothing.
+    user: "1000:1000"
+    group_add:
+      - "44"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+
+    volumes:
+      # Credentials and the keys that encrypt them. Losing this means signing in again.
+      - type: bind
+        source: ${TABLOWEB_DATA_DIR:-.}/config
+        target: /config
+        bind:
+          create_host_path: false
+      # Transcoded segments, for live TV, recordings and multi-view. Allow a few GB per concurrent
+      # viewer: a recording keeps every segment it has transcoded so that seeking works.
+      - type: bind
+        source: ${TABLOWEB_DATA_DIR:-.}/scratch
+        target: /var/tmp/tabloweb
+        bind:
+          create_host_path: false
+
+    environment:
+      TABLOWEB_ENCODER: jetson
+      # bwdif rather than yadif: on ARM it is the cheaper of the two. See docs/encoding.md.
+      TABLOWEB_DEINTERLACER: bwdif
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+      HOME: /tmp
+
+    mem_limit: 3g
+    cpus: 6
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
