@@ -14,6 +14,9 @@ const state = {
   channelByPath: new Map(),
   now: [],
   recordings: [],
+  // Recordings has two sides: everything recorded, and the downloads made from it.
+  recMode: 'all',
+  downloads: { items: [], presets: [], retentionDays: 0, usedBytes: 0, freeBytes: 0, loaded: false, states: '' },
   guide: { start: null, airings: [], loaded: false },
 
   // What the player has open, and which transcode is currently serving it. These are separate
@@ -96,17 +99,19 @@ function showBanner(message) {
 // ------------------------------------------------------------------------ navigation
 
 function setView(view) {
+  // Downloads lives under the Recordings tab: the same section, the other side of its switch.
+  const section = view === 'downloads' ? 'recordings' : view;
   state.view = view;
   for (const tab of document.querySelectorAll('.tab')) {
-    tab.setAttribute('aria-selected', String(tab.dataset.view === view));
+    tab.setAttribute('aria-selected', String(tab.dataset.view === section));
   }
-  for (const section of document.querySelectorAll('.view')) {
-    section.hidden = section.id !== `view-${view}`;
+  for (const s of document.querySelectorAll('.view')) {
+    s.hidden = s.id !== `view-${section}`;
   }
   location.hash = view;
   if (view === 'live') loadNow();
   if (view === 'multiview') loadMultiview();
-  if (view === 'recordings') loadRecordings();
+  if (section === 'recordings') showRecordingsMode(view === 'downloads' ? 'downloads' : 'all');
   if (view === 'guide') loadGuide();
 }
 
@@ -528,6 +533,13 @@ function renderRecordings() {
       bar.append(fill);
       thumb.append(bar);
     }
+
+    // Its downloads, from a button of its own so that a click anywhere else still plays it.
+    const dl = el('button', 'card-dl', '⬇');
+    dl.title = rec.state === 'finished' ? 'Make downloadable' : 'Can be made downloadable once it has finished recording';
+    dl.setAttribute('aria-label', `Downloads of ${rec.title}`);
+    dl.addEventListener('click', (event) => { event.stopPropagation(); showRecordingDownloads(rec); });
+    thumb.append(dl);
     card.append(thumb);
 
     const body = el('div', 'card-body');
@@ -547,6 +559,9 @@ function renderRecordings() {
     if (rec.state === 'recording') meta.append(el('span', 'badge rec', 'RECORDING'));
     if (rec.protected) meta.append(el('span', 'badge kept', 'KEPT'));
     if (rec.watched) meta.append(el('span', 'badge watched', 'WATCHED'));
+    for (const job of downloadsOf(rec.path)) {
+      meta.append(el('span', `badge dl ${job.state}`, `⬇ ${presetLabel(job.preset)} ${DL_BADGE[job.state]}`));
+    }
     body.append(meta);
 
     card.append(body);
@@ -557,6 +572,276 @@ function renderRecordings() {
 
 $('recSearch').addEventListener('input', renderRecordings);
 $('recSort').addEventListener('change', renderRecordings);
+
+// -------------------------------------------------------------------- downloads view
+
+/* A finished recording can be made into a file to take away, an MP4 or the Original as it was
+   recorded: the server copies it off the Tablo (and for an MP4 converts it) in the background, one
+   at a time, so asking is instant and the file turns up under Downloads when it is done. See
+   DownloadManager.cs. */
+
+const DL_ACTIVE = ['queued', 'copying', 'converting'];
+const DL_BADGE = { queued: 'QUEUED', copying: 'MAKING', converting: 'MAKING', ready: 'READY', failed: 'FAILED' };
+const isRecordingsSection = () => state.view === 'recordings' || state.view === 'downloads';
+const downloadsOf = (path) => state.downloads.items.filter((job) => job.recordingPath === path);
+const presetLabel = (id) => state.downloads.presets.find((p) => p.id === id)?.label ?? id;
+const dlCards = new Map();      // download id → the parts of its card that move while it is made
+
+/* A download can be well under a gigabyte — a 720p half hour is about 350 MB. */
+const fmtFileSize = (bytes) => bytes < 1073741824 ? `${Math.max(1, Math.round(bytes / 1048576))} MB` : fmtBytes(bytes);
+
+function showRecordingsMode(mode) {
+  // A page from before downloads existed, still in a browser's cache, has no switch to work.
+  if (!$('dlPanel')) { loadRecordings(); return; }
+  state.recMode = mode;
+  $('recModeAll').setAttribute('aria-pressed', String(mode === 'all'));
+  $('recModeDl').setAttribute('aria-pressed', String(mode === 'downloads'));
+  $('recTools').hidden = mode !== 'all';
+  $('recList').hidden = mode !== 'all';
+  $('dlPanel').hidden = mode !== 'downloads';
+  if (mode === 'all') loadRecordings();
+  else if (state.downloads.loaded) renderDownloads();
+  else $('dlList').replaceChildren(el('div', 'empty', 'Loading downloads…'));
+  loadDownloads();
+}
+
+$('recModeAll')?.addEventListener('click', () => setView('recordings'));
+$('recModeDl')?.addEventListener('click', () => setView('downloads'));
+
+async function loadDownloads() {
+  clearTimeout(loadDownloads.timer);
+  try {
+    const { body } = await api('/api/downloads');
+    const d = state.downloads;
+    // Which downloads there are and the state of each is what the cards and badges depend on.
+    // Progress alone only moves the bars, rather than redrawing everything every few seconds.
+    const states = body.items.map((job) => `${job.id}:${job.state}`).join();
+    const changed = !d.loaded || states !== d.states;
+    Object.assign(d, body, { loaded: true, states });
+    if ($('dlCount')) $('dlCount').textContent = body.items.length ? String(body.items.length) : '';
+
+    if (isRecordingsSection() && state.recMode === 'downloads') {
+      if (changed) renderDownloads();
+      else { body.items.forEach(updateDownloadCard); renderDownloadsHint(); }
+    } else if (isRecordingsSection() && changed && state.recordings.length) {
+      renderRecordings();
+    }
+    if (changed && sheetRecording) showRecordingDownloads(sheetRecording);
+  } catch (err) {
+    if (state.recMode === 'downloads' && !state.downloads.loaded) {
+      $('dlList').replaceChildren(el('div', 'empty', `Could not load downloads: ${err.message}`));
+    }
+  }
+
+  // Often while something is being made, so its progress moves; now and then otherwise.
+  if (isRecordingsSection()) {
+    const busy = state.downloads.items.some((job) => DL_ACTIVE.includes(job.state));
+    loadDownloads.timer = setTimeout(loadDownloads, busy ? 3000 : 30000);
+  }
+}
+
+function renderDownloadsHint() {
+  const d = state.downloads;
+  if (d.problem) { $('dlHint').textContent = d.problem; return; }
+  const parts = ['Finished recordings made into video files, to save onto a laptop, tablet or phone and watch without the Tablo.'];
+  parts.push(d.retentionDays > 0
+    ? `Each one is deleted ${d.retentionDays} days after it was made.`
+    : 'They are kept until they are deleted here.');
+  const space = [d.usedBytes ? `${fmtBytes(d.usedBytes)} used` : null,
+                 d.freeBytes ? `${fmtBytes(d.freeBytes)} free on the server` : null].filter(Boolean);
+  if (space.length) parts.push(`${space.join(', ')}.`);
+  $('dlHint').textContent = parts.join(' ');
+}
+
+function renderDownloads() {
+  renderDownloadsHint();
+  dlCards.clear();
+  const items = state.downloads.items;
+  if (!items.length) {
+    $('dlList').replaceChildren(el('div', 'empty',
+      'Nothing here yet. Under All recordings, press ⬇ on a recording and pick 1080p, 720p or Original.'));
+    return;
+  }
+  $('dlList').replaceChildren(...items.map(downloadCard));
+}
+
+function downloadCard(job) {
+  const card = el('div', 'card dl-card');
+
+  const thumb = el('div', 'thumb');
+  if (job.imageId) thumb.style.backgroundImage = `url(/api/image/${job.imageId})`;
+  else thumb.textContent = '⬇';
+  const bar = el('div', 'progress');
+  const fill = el('i');
+  bar.append(fill);
+  thumb.append(bar);
+  card.append(thumb);
+
+  const body = el('div', 'card-body');
+  body.append(el('div', 'card-title', job.title));
+  if (job.subtitle) body.append(el('div', 'card-sub', job.subtitle));
+
+  const meta = el('div', 'card-meta');
+  if (job.channel) meta.append(el('span', 'chan', job.channel));
+  if (job.aired) {
+    const when = new Date(job.aired);
+    meta.append(el('span', null, `${fmtDay(when)} ${fmtClock(when)}`));
+  }
+  meta.append(el('span', null, fmtDuration(job.durationSeconds)));
+  meta.append(el('span', 'badge dl', presetLabel(job.preset)));
+  body.append(meta);
+
+  const status = el('div', `dl-status ${job.state}`);
+  body.append(status);
+
+  const actions = el('div', 'dl-actions');
+  if (job.state === 'ready') {
+    actions.append(saveLink(job), dlButton('Delete', job, 'delete'));
+  } else if (job.state === 'failed') {
+    actions.append(dlButton('Try again', job, 'retry', 'primary'), dlButton('Delete', job, 'delete'));
+  } else {
+    actions.append(dlButton('Cancel', job, 'cancel'));
+  }
+  body.append(actions);
+  card.append(body);
+
+  dlCards.set(job.id, { bar, fill, status });
+  updateDownloadCard(job);
+  return card;
+}
+
+/* Same origin, so the browser takes the file name from the server and saves rather than plays. */
+function saveLink(job) {
+  const save = el('a', 'primary', 'Download');
+  save.href = job.url;
+  save.setAttribute('download', '');
+  return save;
+}
+
+function updateDownloadCard(job) {
+  const parts = dlCards.get(job.id);
+  if (!parts) return;
+  parts.bar.hidden = job.state !== 'copying' && job.state !== 'converting';
+  parts.fill.style.width = `${Math.round(job.progress * 100)}%`;
+  parts.status.textContent = downloadStatus(job);
+}
+
+function downloadStatus(job) {
+  const pct = `${Math.floor(job.progress * 100)}%`;
+  const left = job.etaSeconds == null ? ''
+    : job.etaSeconds < 60 ? ' · under a minute left' : ` · about ${fmtDuration(job.etaSeconds)} left`;
+  switch (job.state) {
+    case 'queued':
+      return job.queuePosition > 1 ? `Waiting · number ${job.queuePosition} in line` : 'Waiting · next in line';
+    case 'copying': return `Copying from the Tablo · ${pct}${left}`;
+    case 'converting': return `Converting · ${pct}${left}`;
+    case 'ready':
+      return `Ready · ${fmtFileSize(job.sizeBytes)}` +
+        (job.expiresUtc ? ` · kept until ${fmtDay(new Date(job.expiresUtc))}` : '');
+    default: return job.error || 'Something went wrong.';
+  }
+}
+
+function dlButton(label, job, action, className = 'ghost') {
+  const button = el('button', className, label);
+  button.addEventListener('click', () => changeDownload(job, action, button));
+  return button;
+}
+
+async function changeDownload(job, action, button) {
+  const what = `${job.title}${job.subtitle ? ` · ${job.subtitle}` : ''} (${presetLabel(job.preset)})`;
+  if (action === 'delete' && !confirm(`Delete the download of ${what}?`)) return;
+  if (action === 'cancel' && !confirm(`Stop making ${what}?`)) return;
+  button.disabled = true;
+  try {
+    if (action === 'retry') await api(`/api/downloads/${job.id}/retry`, { method: 'POST' });
+    else await api(`/api/downloads/${job.id}`, { method: 'DELETE' });
+  } catch (err) {
+    const parts = dlCards.get(job.id);
+    if (parts) parts.status.textContent = err.message;
+    button.disabled = false;
+  }
+  loadDownloads();
+}
+
+/* The detail sheet for one recording's downloads: a row per size, offering to make it, or saying
+   where it has got to. Redrawn only when a download changes state, so no percentages here — those
+   live on the Downloads side. */
+let sheetRecording = null;
+
+async function showRecordingDownloads(rec) {
+  sheetRecording = rec;
+  if (!state.downloads.loaded) {
+    await loadDownloads();              // draws this sheet itself once the list is in
+    if (state.downloads.loaded) return;
+  }
+
+  $('sheetTitle').textContent = rec.title;
+  $('sheetSub').textContent = rec.subtitle || '';
+  const finished = rec.state === 'finished';
+  $('sheetDesc').textContent = finished
+    ? 'Make it into a video file to save onto a laptop, tablet or phone and watch without the Tablo. ' +
+      'It is made in the background, and turns up under Downloads, ready to save, when it is done.'
+    : 'This is still recording. It can be made downloadable once it has finished.';
+
+  const meta = [];
+  if (rec.channelNumber) meta.push(`${rec.channelNumber} ${rec.channelCallSign || ''}`.trim());
+  if (rec.start) meta.push(`${fmtDay(new Date(rec.start))} ${fmtClock(new Date(rec.start))}`);
+  meta.push(fmtDuration(rec.durationSeconds));
+  $('sheetMeta').replaceChildren(...meta.map((m) => el('span', null, m)));
+
+  $('sheetActions').className = 'sheet-actions stack';
+  $('sheetActions').replaceChildren(...(finished ? state.downloads.presets.map((p) => downloadOption(rec, p)) : []));
+  $('sheet').hidden = false;
+}
+
+function downloadOption(rec, preset) {
+  const job = downloadsOf(rec.path).find((j) => j.preset === preset.id);
+  const row = el('div', 'dl-option');
+  const text = el('div');
+  text.append(el('strong', null, preset.label), el('small', null, job ? downloadSummary(job) : preset.hint));
+  row.append(text);
+
+  if (!job) {
+    const make = el('button', 'primary', 'Make downloadable');
+    make.addEventListener('click', () => makeDownloadable(rec, preset, make));
+    row.append(make);
+  } else if (job.state === 'ready') {
+    row.append(saveLink(job));
+  } else if (job.state === 'failed') {
+    row.append(dlButton('Try again', job, 'retry', 'primary'));
+  } else {
+    const open = el('button', 'ghost', 'See Downloads');
+    open.addEventListener('click', () => { closeSheet(); setView('downloads'); });
+    row.append(open);
+  }
+  return row;
+}
+
+function downloadSummary(job) {
+  switch (job.state) {
+    case 'queued': return 'Waiting its turn. It will be under Downloads when it is done.';
+    case 'copying':
+    case 'converting': return 'Being made now. It will be under Downloads when it is done.';
+    case 'ready': return `Ready · ${fmtFileSize(job.sizeBytes)}`;
+    default: return job.error || 'Something went wrong.';
+  }
+}
+
+async function makeDownloadable(rec, preset, button) {
+  button.disabled = true;
+  try {
+    await api('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: rec.path, preset: preset.id })
+    });
+    await loadDownloads();              // redraws this sheet with the new download in it
+  } catch (err) {
+    button.disabled = false;
+    $('sheetDesc').textContent = `That did not work: ${err.message}`;
+  }
+}
 
 // ------------------------------------------------------------------------ guide view
 
@@ -705,6 +990,8 @@ $('guideNow').addEventListener('click', () => {
 // --------------------------------------------------------------------- detail sheet
 
 function showAiring(airing, channel) {
+  sheetRecording = null;
+  $('sheetActions').className = 'sheet-actions';
   const start = new Date(airing.start);
   const end = new Date(start.getTime() + airing.durationSeconds * 1000);
 
@@ -733,7 +1020,7 @@ function showAiring(airing, channel) {
   $('sheet').hidden = false;
 }
 
-function closeSheet() { $('sheet').hidden = true; }
+function closeSheet() { $('sheet').hidden = true; sheetRecording = null; }
 $('sheetClose').addEventListener('click', closeSheet);
 
 // -------------------------------------------------------------------------- player

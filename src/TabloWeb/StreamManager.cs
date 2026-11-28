@@ -528,22 +528,57 @@ public sealed class StreamManager : IDisposable
         ex.Status == 503 && ex.Message.Contains("no_signal_lock", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The filter chain: deinterlace, optionally shrink, and get the frames wherever the encoder
-    /// needs them. Broadcast is usually interlaced, and the deinterlacer's mode 0:-1:1 only touches
-    /// the frames that say they are — progressive channels pass through untouched.
+    /// What goes before -i: the GPU decoder when one was asked for, and VA-API's render node.
+    /// Shared with <see cref="DownloadManager"/>, which converts the same broadcasts the same way.
     /// </summary>
-    private string VideoFilters()
+    public IReadOnlyList<string> DecodeArgs()
+    {
+        var args = new List<string>();
+
+        // Decode on the GPU too, when asked. Must come before -i, and only makes sense when the
+        // encoder is also on the GPU — otherwise every frame would be downloaded again.
+        if (DecodesOnGpu)
+            args.AddRange(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v", "mpeg2_cuvid"]);
+
+        // VA-API needs the render node opened up front. Decoding stays in software: broadcast
+        // MPEG-2 off an aerial is often ragged, and the software decoder is the forgiving one.
+        if (_encoder == VideoEncoder.Vaapi)
+            args.AddRange(["-vaapi_device", _vaapiDevice]);
+
+        return args;
+    }
+
+    /// <summary>Frames are decoded on, and stay on, the NVIDIA card.</summary>
+    public bool DecodesOnGpu => Nvenc && _hwDecode;
+
+    /// <summary>
+    /// Whether the output needs -pix_fmt yuv420p. Forcing a pixel format would pull frames the GPU
+    /// already holds back into system memory, undoing the point of keeping them there; the
+    /// software path wants it pinned for browser compatibility, and nvmpi takes nothing else.
+    /// </summary>
+    public bool WantsPixelFormat =>
+        _encoder is VideoEncoder.Software or VideoEncoder.Jetson || (Nvenc && !_hwDecode);
+
+    /// <summary>
+    /// The filter chain: deinterlace, optionally shrink to <paramref name="maxHeight"/> (0 for no
+    /// limit), and get the frames wherever the encoder needs them. Broadcast is usually interlaced,
+    /// and the deinterlacer's mode 0:-1:1 only touches the frames that say they are — progressive
+    /// channels pass through untouched. <paramref name="scaleFlags"/> picks the software scaler's
+    /// algorithm; null keeps ffmpeg's default.
+    /// </summary>
+    public string VideoFilters(int maxHeight, string? scaleFlags = null)
     {
         // Frames stay on the GPU end to end, so both filters have to be the CUDA ones. scale_cuda
         // takes no expressions, so a height cap here is absolute: an SD channel would be scaled
         // *up* to it. That is the trade for hardware decoding.
-        if (Nvenc && _hwDecode)
-            return _maxHeight > 0 ? $"yadif_cuda=0:-1:1,scale_cuda=-2:{_maxHeight}" : "yadif_cuda=0:-1:1";
+        if (DecodesOnGpu)
+            return maxHeight > 0 ? $"yadif_cuda=0:-1:1,scale_cuda=-2:{maxHeight}" : "yadif_cuda=0:-1:1";
 
         var chain = DeinterlaceFilter;
         // Only ever downwards: scaling a 480i channel up to 720 would cost more and show nothing.
         // The comma inside min() has to be escaped or ffmpeg reads it as the next filter.
-        if (_maxHeight > 0) chain += $",scale=-2:min(ih\\,{_maxHeight})";
+        if (maxHeight > 0)
+            chain += $",scale=-2:min(ih\\,{maxHeight})" + (scaleFlags is null ? "" : $":flags={scaleFlags}");
         // VA-API encodes from surfaces in the GPU's own memory, so the last step is to put them there.
         if (_encoder == VideoEncoder.Vaapi) chain += ",format=nv12,hwupload";
         return chain;
@@ -559,15 +594,7 @@ public sealed class StreamManager : IDisposable
             "-user_agent", TabloUserAgent
         };
 
-        // Decode on the GPU too, when asked. Must come before -i, and only makes sense when the
-        // encoder is also on the GPU — otherwise every frame would be downloaded again.
-        if (Nvenc && _hwDecode)
-            args.AddRange(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v", "mpeg2_cuvid"]);
-
-        // VA-API needs the render node opened up front. Decoding stays in software: broadcast
-        // MPEG-2 off an aerial is often ragged, and the software decoder is the forgiving one.
-        if (_encoder == VideoEncoder.Vaapi)
-            args.AddRange(["-vaapi_device", _vaapiDevice]);
+        args.AddRange(DecodeArgs());
 
         // Input seek: cheap, and the only way to start a recording part-way through, since we
         // transcode from the beginning of whatever we read.
@@ -583,7 +610,7 @@ public sealed class StreamManager : IDisposable
         args.AddRange([
             "-i", session.SourceUrl,
             "-map", "0:v:0", "-map", "0:a:0", "-sn", "-dn",
-            "-vf", VideoFilters()
+            "-vf", VideoFilters(_maxHeight)
         ]);
 
         // Quality is chosen by where the viewer is. On the LAN there is gigabit to spare and the
@@ -598,11 +625,7 @@ public sealed class StreamManager : IDisposable
         // arguments with a shorter GOP — see VideoEncoderArgs.
         args.AddRange(VideoEncoderArgs(_encoder, quality));
 
-        // Forcing a pixel format would pull frames the GPU already holds back into system memory,
-        // undoing the point of keeping them there; the software path wants it pinned for browser
-        // compatibility, and nvmpi takes nothing else.
-        if (_encoder is VideoEncoder.Software or VideoEncoder.Jetson || (Nvenc && !_hwDecode))
-            args.AddRange(["-pix_fmt", "yuv420p"]);
+        if (WantsPixelFormat) args.AddRange(["-pix_fmt", "yuv420p"]);
 
         args.AddRange([
             "-c:a", "aac", "-ac", "2", "-b:a", quality.AudioRate,

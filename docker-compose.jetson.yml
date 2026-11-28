@@ -52,6 +52,14 @@ services:
         target: /var/tmp/tabloweb
         bind:
           create_host_path: false
+      # Recordings made downloadable, kept for TABLOWEB_DOWNLOAD_DAYS. Each MP4 also needs room for
+      # a copy of the recording while it is converted, and an Original is that copy: about 4 GB per
+      # hour of HD.
+      - type: bind
+        source: ${TABLOWEB_DATA_DIR:-.}/downloads
+        target: /downloads
+        bind:
+          create_host_path: false
 
     environment:
       TABLOWEB_ENCODER: jetson

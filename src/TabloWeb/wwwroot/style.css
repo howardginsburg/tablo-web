@@ -161,6 +161,48 @@ main { padding: 16px; max-width: 1600px; margin: 0 auto; }
 .live-prog { height: 3px; background: var(--panel-2); border-radius: 2px; overflow: hidden; margin-top: 8px; }
 .live-prog > i { display: block; height: 100%; background: var(--accent); }
 
+/* ---------------------------------------------------------------- downloads */
+
+/* Recordings' switch between everything recorded and the downloads made from it. */
+.segmented {
+  display: inline-flex; gap: 2px; padding: 3px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 9px;
+}
+.segmented button {
+  background: none; border: 0; border-radius: 6px; padding: 5px 12px; cursor: pointer; color: var(--muted);
+}
+.segmented button:hover { color: var(--text); }
+.segmented button[aria-pressed="true"] { background: var(--panel-2); color: var(--text); }
+.segmented .count { font-size: 12.5px; margin-left: 2px; }
+
+/* ⬇ on a recording's artwork: its downloads, without starting playback. */
+.card-dl {
+  position: absolute; top: 8px; right: 8px; width: 34px; height: 34px; border-radius: 50%;
+  border: 1px solid #ffffff2e; background: #0d1117d9; color: var(--text); font-size: 16px;
+  line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center;
+}
+.card-dl:hover { border-color: var(--accent); color: var(--accent); }
+
+.badge.dl { background: #1b2a3d; color: var(--accent); }
+.badge.dl.ready { background: #14361f; color: var(--good); }
+.badge.dl.failed { background: #3d1d1d; color: var(--bad); }
+
+/* A download's card is not one big button the way a recording's is: its buttons do the work. */
+.dl-card { cursor: default; }
+.dl-card:hover { border-color: var(--line); transform: none; }
+.dl-card .thumb .progress { height: 4px; }
+.dl-status { font-size: 13px; margin-top: 8px; }
+.dl-status.ready { color: var(--good); }
+.dl-status.failed { color: var(--bad); }
+.dl-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+a.primary { display: inline-block; text-decoration: none; }
+
+/* One row per size in a recording's detail sheet. */
+.dl-option { display: flex; align-items: center; gap: 12px; }
+.dl-option > div { flex: 1; min-width: 0; }
+.dl-option strong { display: block; font-size: 14px; }
+.dl-option small { color: var(--muted); font-size: 12.5px; }
+
 /* -------------------------------------------------------------------- guide */
 
 .loading { padding: 32px 0; color: var(--muted); text-align: center; }
@@ -354,6 +396,7 @@ video::cue {
 .sheet p { color: #c3cdd8; font-size: 14px; margin: 10px 0 0; max-height: 32vh; overflow: auto; }
 .sheet-meta { color: var(--muted); font-size: 12.5px; margin-top: 10px; display: flex; gap: 10px; flex-wrap: wrap; }
 .sheet-actions { margin-top: 14px; display: flex; gap: 8px; }
+.sheet-actions.stack { flex-direction: column; align-items: stretch; gap: 10px; }
 
 @media (max-width: 640px) {
   .topbar { gap: 10px; padding: 0 10px; }

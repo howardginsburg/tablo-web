@@ -112,8 +112,27 @@ POST /guide/channels/123/watch          → {playlist_url: "http://…/…m3u8",
 POST /recordings/airings/789/watch      → same
 ```
 
-The playlist is HLS, and the payload inside it is **MPEG-2 video with AC3 audio**, so it is not
-something a browser can play. The request needs the same `User-Agent`, or you get a 403.
+The playlist is HLS, and the payload inside it is **MPEG-2 video with AC3 audio** — or AAC 5.1,
+in the recordings checked on firmware 2.2.58 — so it is not something a browser can play. The
+request needs the same `User-Agent`, or you get a 403.
+
+A recording's playlist is the whole programme at once. `playlist_url` is a master playlist naming
+one media playlist, which lists every segment and ends in `#EXT-X-ENDLIST`. Each segment is an
+`#EXT-X-BYTERANGE` of one of a handful of large `.ts` files: the recording as it sits on the
+DVR's disk. An hour of HD was six files of about 700 MB, carved into 1,718 ranges of one to three
+seconds:
+
+```
+#EXTINF:2.6026,
+#EXT-X-PROGRAM-DATE-TIME:2026-11-14T01:59:49.835Z
+#EXT-X-BYTERANGE:3424044@2533488
+/stream/segw.ts?<token>
+```
+
+So a recording can be fetched whole with a few ranged GETs, which is how downloads copy it. The
+DVR serves them as fast as its 100 Mbps port allows — about 11.5 MB/s whether over one connection
+or several, ten times faster than an HD recording plays — and the token kept working through long
+idle gaps.
 
 **Starting a live stream ties up a tuner for as long as something keeps fetching segments.** There
 is no explicit "stop" — stop asking and the DVR eventually releases it. Anything long-lived

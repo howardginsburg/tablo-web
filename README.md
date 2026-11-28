@@ -30,6 +30,9 @@ decode natively.
 
 - **Live TV** — every channel with what is on it now and how far through it is; click to watch.
 - **Recordings** — artwork, search and sort, resume where you left off.
+- **Downloads** — make any finished recording into an MP4, at 1080p or 720p, or keep it exactly as
+  recorded, to save onto a laptop, tablet or phone and watch where the Tablo cannot be reached. It
+  is made in the background, one at a time, and kept on the server for 30 days.
 - **Guide** — a scrolling 14-day grid, showing what is already scheduled to record. It is
   loaded once a day, in the small hours, because a full load is the hardest thing anything
   does to the DVR.

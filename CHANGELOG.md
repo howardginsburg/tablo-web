@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-11-28 — Downloads
+
+- **Recordings › Downloads.** Press ⬇ on a finished recording and choose 1080p, 720p or Original.
+  The server copies it off the Tablo and, for the two sizes, converts it to an MP4 (H.264 and
+  stereo AAC, no captions) in the background, one at a time; the Downloads side of the Recordings
+  tab shows its progress, then a Download button. Files are deleted 30 days after they were made
+  (`TABLOWEB_DOWNLOAD_DAYS`). The copy off the Tablo is held to 50 Mbps (`TABLOWEB_DOWNLOAD_MBPS`)
+  so live TV still gets through the DVR's 100 Mbps port, and the conversion uses the playback
+  encoder and settings at a lower CPU priority. See
+  [docs/configuration.md](docs/configuration.md#downloads).
+- **Original** keeps that copy as the download: the recording exactly as the Tablo stored it,
+  MPEG-2 with the broadcast's own sound and captions, in a `.ts` of about 4 GB per hour of HD. It
+  is the quickest to make and loses nothing, but needs a player such as VLC.
+- **A recording is copied off the Tablo once** for everything asked of it before the first is
+  done, and a kept Original is converted from rather than copied again.
+- **`/downloads`** is a new mount in both compose files (`TABLOWEB_DOWNLOAD_DIR`). On the Jetson,
+  create `${TABLOWEB_DATA_DIR}/downloads`, owned by uid 1000, before upgrading.
+- **The page, script and styles are sent with `Cache-Control: no-cache`.** Without it browsers
+  reused them for a day or more after an upgrade, so a new page could run an old script.
+- **docs/protocol.md** describes how a recording's playlist is laid out (byte ranges of a few large
+  files) and notes the AAC audio seen on firmware 2.2.58.
+
 ## 2026-11-13 — NVIDIA Jetson support
 
 - **`TABLOWEB_ENCODER=jetson`** encodes on a Jetson's own video encoder through the L4T

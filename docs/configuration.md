@@ -176,6 +176,51 @@ touches frames flagged interlaced — so the progressive channels pass through u
 way, and turning it off leaves visible motion judder on the 1080i ones. It looks acceptable on a
 phone and bad on a television.
 
+## Downloads
+
+A finished recording can be made into a file to save onto a laptop, tablet or phone and watch
+where the Tablo cannot be reached — on a plane, say. Under **Recordings**, press **⬇** on a
+recording and pick 1080p, 720p or Original. The file is made in the background, and the
+**Downloads** side of the Recordings tab lists it with its progress, then a **Download** button
+once it is ready. Everyone signed in sees the same list.
+
+| Variable | Default | |
+|---|---|---|
+| `TABLOWEB_DOWNLOAD_DIR` | `downloads/` beside the binary, `/downloads` in Docker | Where the files are made and kept |
+| `TABLOWEB_DOWNLOAD_DAYS` | `30` | Days a finished file is kept (`0` keeps it until someone deletes it) |
+| `TABLOWEB_DOWNLOAD_MBPS` | `50` | Ceiling for copying a recording off the Tablo, in Mbps (`0` for none) |
+
+**Two sizes, and the Original.** *1080p* has the picture and bitrate of watching at home (see
+[Bitrate](#bitrate)), which came to about 1.6 GB per hour of a 1080i channel and 1.9 GB of a 720p
+one, which has twice the frames. *720p* is the away-from-home bitrate at 720 lines, about
+0.6–0.7 GB per hour. A channel broadcast in 720p stays 720p either way; nothing is scaled up. Both
+are H.264 video with stereo AAC sound in an MP4, which plays on Windows, macOS, iOS and Android
+without anything installed. Just the picture and the sound: no captions.
+
+*Original* is the recording exactly as the Tablo stored it, in a `.ts` file: MPEG-2 video with the
+broadcast's own sound and its captions, nothing converted, at about 4 GB per hour of HD. It is the
+quickest to make and loses nothing, but few built-in players take MPEG-2. VLC plays it anywhere;
+Windows' Media Player needs Microsoft's free *MPEG-2 Video Extension*, and most phones need an
+app such as VLC.
+
+**One at a time, in two steps.** First the recording is copied off the Tablo exactly as it is
+stored. That is the only part that involves the DVR, and its port is 100 Mbps and shared with live
+TV, so the copy is held to `TABLOWEB_DOWNLOAD_MBPS`: at 50, an hour of HD takes about eleven
+minutes. For an Original that is all. For 1080p and 720p it is then converted with the same
+encoder and settings as playback, at a lower CPU priority than anyone watching (`nice` 10). On a
+Jetson AGX Xavier that took about 16 minutes per hour of a 1080i channel and 22–24 for a 720p
+one; see [encoding.md](encoding.md#nvidia-jetson). A recording is copied once for everything
+asked of it before the first is done, and a kept Original is converted from rather than copied
+again.
+
+**Disk.** A finished file is deleted `TABLOWEB_DOWNLOAD_DAYS` after it was made. While an MP4 is
+being made it also needs room for the copy — about 4 GB per hour of HD — which goes as soon as the
+conversion is done; a download does not start without the room it needs plus 2 GB to spare. The
+Downloads side shows what is in use and what is free.
+
+Downloads survive a restart. Anything that was in progress starts again, from the conversion if
+the copy had finished.
+
 ## Encoding
 
 | Variable | Default | |

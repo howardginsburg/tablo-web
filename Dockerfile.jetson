@@ -118,12 +118,14 @@ WORKDIR /app
 COPY --from=build /app .
 
 # One scratch directory holds both work trees, so a single mount covers them and the app can still
-# wipe each at startup (it cannot delete a mount point itself).
+# wipe each at startup (it cannot delete a mount point itself). Downloads are kept, not wiped, so
+# they get a mount of their own.
 ENV PATH=/opt/ffmpeg/bin:$PATH \
     TABLOWEB_URLS=http://0.0.0.0:8787 \
     TABLOWEB_CONFIG_DIR=/config \
     TABLOWEB_STREAM_DIR=/var/tmp/tabloweb/stream \
     TABLOWEB_MOSAIC_DIR=/var/tmp/tabloweb/mosaic \
+    TABLOWEB_DOWNLOAD_DIR=/downloads \
     TABLOWEB_ENCODER=jetson
 
 VOLUME ["/config"]

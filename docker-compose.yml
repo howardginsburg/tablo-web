@@ -26,6 +26,10 @@ services:
       # The same again for multi-view's tiled output. It is a 40-second sliding window, so it
       # stays small whatever happens.
       # - ./mosaic:/var/tmp/tabloweb-mosaic
+      # Recordings made downloadable: MP4s of roughly 0.6–0.7 GB (720p) or 1.6–1.9 GB (1080p) per
+      # hour, or Originals of about 4 GB per hour of HD, kept for TABLOWEB_DOWNLOAD_DAYS. Mounted
+      # so a rebuilt container does not lose them.
+      - ./downloads:/downloads
 
     environment:
       # Software encoding. `auto` would look for a GPU first; this file has no GPU to find, so

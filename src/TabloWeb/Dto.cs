@@ -105,3 +105,26 @@ public sealed record StatusDto(
 
 public sealed record PlayDto(
     string SessionId, string Url, bool Live, double OffsetSeconds, int DurationSeconds);
+
+/// <summary>The Downloads list, with what the page needs to offer a new one and explain the rest.</summary>
+public sealed record DownloadsDto(
+    IReadOnlyList<DownloadPresetDto> Presets, int RetentionDays, long UsedBytes, long FreeBytes,
+    IReadOnlyList<DownloadDto> Items,
+    /// <summary>Why downloads are switched off, when they are.</summary>
+    string? Problem);
+
+public sealed record DownloadPresetDto(string Id, string Label, string Hint);
+
+public sealed record DownloadDto(
+    string Id, string RecordingPath, string Preset, string Title, string? Subtitle, string? Channel,
+    string? Aired, int DurationSeconds, long? ImageId,
+    /// <summary>queued, copying, converting, ready or failed.</summary>
+    string State,
+    /// <summary>How far through the current step (copying or converting) it is, 0 to 1.</summary>
+    double Progress, double? EtaSeconds,
+    /// <summary>Place in line while queued, 1 being next.</summary>
+    int? QueuePosition,
+    long SizeBytes, DateTime CreatedUtc, DateTime? CompletedUtc, DateTime? ExpiresUtc,
+    string? Error,
+    /// <summary>Where to fetch the finished file from; null until it is ready.</summary>
+    string? Url);

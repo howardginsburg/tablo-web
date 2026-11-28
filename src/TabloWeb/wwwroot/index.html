@@ -69,7 +69,12 @@
   <section class="view" id="view-recordings" hidden>
     <div class="viewhead">
       <h1>Recordings <span class="count" id="recCount"></span></h1>
-      <div class="viewtools">
+      <!-- Downloads lives under Recordings: the same tab, the other side of this switch. -->
+      <div class="segmented" role="group" aria-label="Show">
+        <button id="recModeAll" aria-pressed="true">All recordings</button>
+        <button id="recModeDl" aria-pressed="false">Downloads <span class="count" id="dlCount"></span></button>
+      </div>
+      <div class="viewtools" id="recTools">
         <select id="recSort" class="select" aria-label="Sort recordings">
           <option value="date">Newest first</option>
           <option value="title">Title</option>
@@ -79,6 +84,10 @@
       </div>
     </div>
     <div class="cards recordings" id="recList"></div>
+    <div id="dlPanel" hidden>
+      <p class="mv-hint" id="dlHint"></p>
+      <div class="cards recordings" id="dlList"></div>
+    </div>
   </section>
 
   <!-- ----------------------------------------------------------------- Guide -->

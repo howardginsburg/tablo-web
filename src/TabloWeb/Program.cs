@@ -36,11 +36,17 @@ builder.Logging.AddFilter("Microsoft.AspNetCore.DataProtection", LogLevel.Error)
 builder.Services.AddSingleton<TabloSession>();
 builder.Services.AddSingleton<StreamManager>();
 builder.Services.AddSingleton<MosaicManager>();
+builder.Services.AddSingleton<DownloadManager>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DownloadManager>());
 builder.Services.AddHostedService<Warmer>();
 builder.Services.AddHostedService<Discovery>();
 builder.Services.AddHttpClient("device").ConfigurePrimaryHttpMessageHandler(
     // Snapshot images come from a raw LAN IP; a system proxy would refuse to route it.
     () => new SocketsHttpHandler { UseProxy = false, Proxy = null });
+// Copying a whole recording off the Tablo takes minutes, so no overall timeout: DownloadManager
+// gives up on a connection that stalls instead.
+builder.Services.AddHttpClient("tablo-copy", c => c.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { UseProxy = false, Proxy = null });
 builder.Services.AddHttpClient("github", c =>
 {
     // The GitHub API 403s any request with no User-Agent at all.
@@ -64,7 +70,14 @@ var app = builder.Build();
 app.UseForwardedHeaders();
 app.UseTabloLogin();
 app.UseDefaultFiles();
-app.UseStaticFiles();
+// Ask the browser to check back before reusing the page, script or styles. Without a rule it
+// guesses how long they stay fresh — a day or more for files that have not changed in weeks — so
+// after an upgrade a visitor could run the old script against the new page, or the reverse. An
+// unchanged file costs a 304 and nothing more.
+app.UseStaticFiles(new StaticFileOptions
+{
+    OnPrepareResponse = ctx => ctx.Context.Response.Headers.CacheControl = "no-cache"
+});
 app.MapLoginEndpoints();
 
 CredentialStore.Use(app.Services.GetRequiredService<IDataProtectionProvider>());
@@ -72,6 +85,7 @@ CredentialStore.Use(app.Services.GetRequiredService<IDataProtectionProvider>());
 var tablo = app.Services.GetRequiredService<TabloSession>();
 var streams = app.Services.GetRequiredService<StreamManager>();
 var mosaics = app.Services.GetRequiredService<MosaicManager>();
+var downloads = app.Services.GetRequiredService<DownloadManager>();
 
 // Credentials from the environment or from a previous sign-in, so a restart reconnects and
 // starts warming the guide without waiting for a browser.
@@ -291,6 +305,53 @@ app.MapGet("/stream/{id}/{file}", (string id, string file) =>
     return Results.File(File.OpenRead(path), type, enableRangeProcessing: !file.EndsWith(".m3u8"));
 });
 
+// ---------------------------------------------------------------------------------- downloads
+
+// Finished recordings made into files in the background (MP4s, or the recording as it was
+// broadcast), to take away and watch offline. See DownloadManager for how.
+app.MapGet("/api/downloads", () => downloads.Snapshot());
+
+app.MapPost("/api/downloads", async (DownloadRequest request, CancellationToken ct) =>
+{
+    var preset = DownloadManager.Presets.FirstOrDefault(p => p.Id == request.Preset);
+    if (preset is null || string.IsNullOrWhiteSpace(request.Path))
+        return Results.BadRequest(new { error = "Pick a recording and what to make of it." });
+    try
+    {
+        // The cached list first. A recording that has only just finished may still be listed as
+        // recording there, so look again at the Tablo before refusing it.
+        var recording = (await tablo.RecordingsAsync(false, ct)).FirstOrDefault(r => r.Path == request.Path);
+        if (recording?.VideoDetails.State != "finished")
+            recording = (await tablo.RecordingsAsync(true, ct)).FirstOrDefault(r => r.Path == request.Path);
+        if (recording is null)
+            return Results.NotFound(new { error = "The Tablo no longer has that recording." });
+        if (recording.VideoDetails.State != "finished")
+            return Results.Conflict(new { error = "That is still recording. It can be made downloadable once it has finished." });
+        return Results.Ok(downloads.ToDto(downloads.Enqueue(recording, preset)));
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogWarning(ex, "Could not queue a download of {Path}", request.Path);
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status502BadGateway);
+    }
+});
+
+app.MapPost("/api/downloads/{id}/retry", (string id) =>
+    downloads.Retry(id)
+        ? Results.Ok(new { })
+        : Results.NotFound(new { error = "That download is not waiting to be tried again." }));
+
+app.MapDelete("/api/downloads/{id}", (string id) =>
+    downloads.Delete(id) ? Results.Ok(new { }) : Results.NotFound(new { error = "That download has already gone." }));
+
+// The file itself, offered as an attachment so a browser saves it rather than playing it. The name
+// in the URL is only there for the browser's benefit; the id is what is looked up. HEAD as well as
+// GET: download managers and some players ask for the size before they fetch.
+app.MapMethods("/downloads/{id}/{name}", [HttpMethods.Get, HttpMethods.Head], (string id) =>
+    downloads.FileFor(id) is { } file
+        ? Results.File(file.Path, file.ContentType, file.Name, enableRangeProcessing: true)
+        : Results.NotFound());
+
 // ---------------------------------------------------------------------------------- multi-view
 
 // Several live channels tiled into one stream, composited by ffmpeg on the server (see
@@ -408,6 +469,8 @@ static void LoadDotEnv()
 }
 
 public sealed record PlayRequest(string Path, bool Live, double? Position, int? Duration);
+
+public sealed record DownloadRequest(string? Path, string? Preset);
 
 public sealed record MosaicRequest(string[]? Channels);
 

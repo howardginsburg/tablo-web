@@ -106,6 +106,22 @@ On real channels, from a Tablo 4G DUAL over Ethernet, in the same power mode:
 The bitrate target does not scale with the picture, so SD channels get the same average as HD:
 more than they need on the LAN. Lower `TABLOWEB_BITRATE` if that matters.
 
+**Downloads** ([configuration.md](configuration.md#downloads)) at 1080p and 720p convert with the
+same encoder and settings, flat out rather than at 3x; an Original is not converted at all.
+Measured 2026-11-28 on real recordings, one at a time:
+
+| Source | Download | Speed | CPU | Size |
+|---|---|---|---|---|
+| 1080i (CBS) | 1080p, 4 Mbps | 3.7x realtime, 16 min per hour | about 210% | 1.6 GB per hour |
+| 1080i (CBS) | 720p, 1.5 Mbps | 3.5–4x | about 350% (the scaling) | 0.6 GB per hour |
+| 720p60 (CW) | 1080p (stays 720p), 4 Mbps | 2.7x, 22 min per hour | | 1.9 GB per hour |
+| 720p60 (CW) | 720p, 1.5 Mbps | 2.5x, 24 min per hour | about 200% | 0.7 GB per hour |
+
+One conversion is limited by how quickly a single encoder session turns frames around, not by the
+CPU (decoding alone runs at 8–9x) or the encoder's capacity: two at once ran at 2.2–2.3x each and
+three at 1.9x each. The nvmpi presets (`fast`, `ultrafast`) and deeper buffers made no
+difference. Splitting a recording across parallel sessions would be the way to go faster.
+
 Captions, aspect ratio and colour description come through by way of a patch to nvmpi
 (`jetson/patches/`). The encoder's own VUI writer cannot be told the colorimetry and labels every
 picture BT.601, so the patch leaves it off and has FFmpeg's `h264_metadata` filter write the

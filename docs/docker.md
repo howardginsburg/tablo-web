@@ -17,6 +17,7 @@ The image is built from the `Dockerfile` here — a two-stage build that publish
 | `/config` | The encrypted Tablo credentials and the data-protection keys. **Mount this.** Without it, every `docker compose up --build` signs everyone out and forgets the DVR. |
 | `/var/tmp/tabloweb-stream` | Transcoded segments. Fine inside the container; mount a disk if the container filesystem is small. Allow a few GB per concurrent viewer — a recording keeps every segment it has transcoded so that seeking works. |
 | `/var/tmp/tabloweb-mosaic` | Multi-view's tiled output. Nothing to mount in practice: it is a 40-second sliding window, so it stays small. |
+| `/downloads` | Recordings made downloadable (see [Downloads](configuration.md#downloads)). **Mount this** if you use them, or rebuilding the container deletes them. Allow about 1.6–1.9 GB per hour kept at 1080p or 4 GB per hour of HD kept as Original, and 4 GB per hour of HD more while an MP4 is being made. |
 
 Do not put the stream directory on tmpfs unless you have RAM to spare: a two-hour recording at
 3 Mbps is about 2.7 GB, and it is all held while someone is watching.
@@ -82,7 +83,7 @@ container runtime. Other JetPack 5 Jetsons with a hardware encoder may work the 
 git clone https://github.com/ksaye/tablo-web.git
 cd tablo-web
 cp .env.example .env      # then set TABLOWEB_DATA_DIR and TZ
-sudo mkdir -p /srv/tablo-web/config /srv/tablo-web/scratch
+sudo mkdir -p /srv/tablo-web/config /srv/tablo-web/scratch /srv/tablo-web/downloads
 sudo chown -R 1000:1000 /srv/tablo-web && sudo chmod 700 /srv/tablo-web/config
 docker compose up -d --build
 ```
