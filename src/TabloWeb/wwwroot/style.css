@@ -275,11 +275,15 @@ a.primary { display: inline-block; text-decoration: none; }
 .player-title span { font-size: 12.5px; color: var(--muted); }
 .close { margin-left: auto; padding: 5px 10px; }
 
-/* The captions toggle sits with the close button; whichever of the two comes first takes the
-   gap, so the pair stays together on the right whether or not captions are on offer. */
-.cc { margin-left: auto; padding: 5px 10px; font-weight: 700; letter-spacing: .5px; }
-.cc + .close { margin-left: 8px; }
+/* The player's buttons stay together on the right, whichever of them are showing. */
+.player-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.cc { padding: 5px 10px; font-weight: 700; letter-spacing: .5px; }
 .cc[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #051016; }
+
+/* Record what is on: red while it records, amber when no tuner is free for it. */
+.rec { padding: 5px 10px; font-weight: 600; white-space: nowrap; }
+.rec[aria-pressed="true"] { color: var(--bad); border-color: var(--bad); }
+.rec.conflict { color: var(--warn); border-color: var(--warn); }
 
 /* Broadcast captions arrive as a wall of white on nothing; a box behind them is what makes
    them readable over a bright picture, and 608 text is monospaced by convention. */
@@ -397,6 +401,11 @@ video::cue {
 .sheet-meta { color: var(--muted); font-size: 12.5px; margin-top: 10px; display: flex; gap: 10px; flex-wrap: wrap; }
 .sheet-actions { margin-top: 14px; display: flex; gap: 8px; }
 .sheet-actions.stack { flex-direction: column; align-items: stretch; gap: 10px; }
+.sheet-series { margin-top: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sheet-series > span { color: var(--muted); font-size: 13px; }
+.sheet-note { margin-top: 10px; font-size: 13px; color: var(--muted); }
+.sheet-note.warn { color: var(--warn); }
+.segmented button:disabled { opacity: .55; cursor: default; }
 
 @media (max-width: 640px) {
   .topbar { gap: 10px; padding: 0 10px; }

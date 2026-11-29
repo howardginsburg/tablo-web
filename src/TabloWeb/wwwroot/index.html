@@ -69,8 +69,9 @@
   <section class="view" id="view-recordings" hidden>
     <div class="viewhead">
       <h1>Recordings <span class="count" id="recCount"></span></h1>
-      <!-- Downloads lives under Recordings: the same tab, the other side of this switch. -->
-      <div class="segmented" role="group" aria-label="Show">
+      <!-- Downloads lives under Recordings: the same tab, the other side of this switch. A
+           read-only site has no downloads, so it has no switch either. -->
+      <div class="segmented" id="recMode" role="group" aria-label="Show">
         <button id="recModeAll" aria-pressed="true">All recordings</button>
         <button id="recModeDl" aria-pressed="false">Downloads <span class="count" id="dlCount"></span></button>
       </div>
@@ -121,10 +122,15 @@
       <strong id="playerTitle"></strong>
       <span id="playerSub"></span>
     </div>
-    <!-- Broadcast captions ride inside the video as EIA-608 data; they only become a track
-         once the player has actually seen some, so this stays hidden until then. -->
-    <button class="ghost cc" id="ccBtn" title="Closed captions" hidden aria-pressed="false">CC</button>
-    <button class="ghost close" id="playerClose" title="Close player">✕</button>
+    <div class="player-actions">
+      <!-- Records what is on. Only for an antenna channel with listings, and never on a
+           read-only site. -->
+      <button class="ghost rec" id="recBtn" hidden aria-pressed="false">● Record</button>
+      <!-- Broadcast captions ride inside the video as EIA-608 data; they only become a track
+           once the player has actually seen some, so this stays hidden until then. -->
+      <button class="ghost cc" id="ccBtn" title="Closed captions" hidden aria-pressed="false">CC</button>
+      <button class="ghost close" id="playerClose" title="Close player">✕</button>
+    </div>
   </div>
 
   <div class="player-stage" id="playerStage" title="Double-click or press F for full screen">
@@ -174,6 +180,9 @@
   <p id="sheetDesc"></p>
   <div class="sheet-meta" id="sheetMeta"></div>
   <div class="sheet-actions" id="sheetActions"></div>
+  <!-- A programme's series and how much of it records: all episodes, new ones, or none. -->
+  <div class="sheet-series" id="sheetSeries" hidden></div>
+  <div class="sheet-note" id="sheetNote" hidden></div>
 </div>
 
 <script src="vendor/hls.min.js"></script>

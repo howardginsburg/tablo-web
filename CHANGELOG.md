@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-11-28 — Recording from the guide and the player; no sign-in means read-only
+
+- **Recording from the guide.** A programme that has not finished offers **● Record** /
+  **Don't record**, and one in a series offers the series: **All episodes**, **New episodes** or
+  **Off** — the Tablo's own three rules, with the one in force pressed. See
+  [docs/configuration.md](docs/configuration.md#recording).
+- **● Record in the player** records the programme on the channel being watched live, from then
+  to its end, and pressing it again stops it, keeping what was recorded. Nothing is recorded from
+  free streaming channels or channels without listings.
+- **The guide's marks stay right.** After a change the server re-reads, with a few batch calls
+  rather than a guide reload, the programmes it can have moved: the one changed or the series'
+  episodes, and everything already set to record, which one more recording can push into
+  conflict. A cancel's freed tuner reaches an overlapping conflict a second or two later, so the
+  server waits for that too. Conflicts show amber in the guide and as **● No tuner free** in the
+  player; episodes a series rule passes over are no longer marked as if set to record.
+- **`TABLOWEB_NO_LOGIN` now makes the site read-only.** Anyone who can reach it is using it, so
+  nothing can be recorded and Downloads is switched off: no ⬇ buttons, no Downloads side to the
+  Recordings tab, and the downloads already made are hidden — kept on the server, still expiring
+  on time, and back when the sign-in is. Nor can a visitor make the server forget its Tablo
+  account (`/api/signout?forget=true`) or, on Windows, install an update; the update banner is
+  not shown. The server refuses those requests too.
+- **The player's buttons** (Record, CC and close) stay together on the right whichever are showing.
+- **docs/protocol.md** gives the real shapes of airing paths, which the scheduling calls take.
+
 ## 2026-11-28 — Downloads
 
 - **Recordings › Downloads.** Press ⬇ on a finished recording and choose 1080p, 720p or Original.

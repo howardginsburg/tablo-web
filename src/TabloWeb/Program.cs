@@ -7,7 +7,8 @@ using TabloWeb.Services;
 // Tablo web — a browser front end for the Tablo 4th-generation DVR.
 //
 // Shows the 14-day guide, everything recorded, and what is on live, and plays any of it in the
-// browser by transcoding through ffmpeg (see StreamManager for why that is unavoidable).
+// browser by transcoding through ffmpeg (see StreamManager for why that is unavoidable). It can
+// also record, from the guide or the player, and make downloads, unless it is read-only.
 //
 // You sign in with the Tablo account itself (see Login.cs); that same sign-in is what connects
 // the server to the DVR. The gate covers the page, the artwork and the video segments alike.
@@ -120,6 +121,10 @@ app.MapGet("/api/update", () =>
 // service partway through, on purpose).
 app.MapPost("/api/update/install", () =>
 {
+    // It restarts the service for everyone, so not at a visitor's say-so.
+    if (Login.ReadOnly)
+        return Results.Json(new { error = "This site is read-only: run the new installer on the server itself." },
+            statusCode: StatusCodes.Status403Forbidden);
     if (!OperatingSystem.IsWindows())
         return Results.BadRequest(new { error = "The installer only exists for Windows; update this install the way you deployed it (git pull, or a new Docker image)." });
     if (!updateChecker.State.Available)
@@ -305,14 +310,71 @@ app.MapGet("/stream/{id}/{file}", (string id, string file) =>
     return Results.File(File.OpenRead(path), type, enableRangeProcessing: !file.EndsWith(".m3u8"));
 });
 
+// ---------------------------------------------------------------------------------- recording
+
+// Record from the guide or the player: one airing, or a series by rule. Not on a read-only site
+// (TABLOWEB_NO_LOGIN). The paths go to the DVR as they are, so only airings and series from its
+// own guide are accepted.
+app.MapPost("/api/record/airing", async (RecordAiringRequest request, CancellationToken ct) =>
+{
+    if (Login.ReadOnly) return ReadOnlyRefusal();
+    var path = request.Path ?? "";
+    if (TabloClient.IsFast(path))
+        return Results.BadRequest(new { error = "Free streaming channels can be watched but not recorded." });
+    if (!tablo.IsGuideAiring(path))
+        return Results.BadRequest(new { error = "That is not in the Tablo's guide, so it cannot be recorded." });
+    if (request.Record && tablo.AiringEnded(path))
+        return Results.Conflict(new { error = "That has already finished." });
+    try
+    {
+        var marks = await tablo.ScheduleAiringAsync(path, request.Record, ct);
+        return Results.Ok(new { airings = marks.Select(ScheduleDto.From).ToList() });
+    }
+    catch (Exception ex) { return RecordingFailed(ex, app.Logger, path); }
+});
+
+app.MapGet("/api/record/series", async (string? path, CancellationToken ct) =>
+{
+    if (Login.ReadOnly) return ReadOnlyRefusal();
+    if (path is null || !tablo.IsGuideSeries(path)) return NotASeries();
+    try { return Results.Ok(new { path, rule = await tablo.SeriesRuleAsync(path, ct) }); }
+    catch (Exception ex) { return RecordingFailed(ex, app.Logger, path); }
+});
+
+app.MapPost("/api/record/series", async (RecordSeriesRequest request, CancellationToken ct) =>
+{
+    if (Login.ReadOnly) return ReadOnlyRefusal();
+    if (request.Path is not { } path || !tablo.IsGuideSeries(path)) return NotASeries();
+    if (request.Rule is not ("all" or "new" or "none"))
+        return Results.BadRequest(new { error = "Record all episodes, new ones, or none." });
+    try
+    {
+        var marks = await tablo.SetSeriesRuleAsync(path, request.Rule, ct);
+        // How the rule landed on the episodes still to come, so the page can say so.
+        var now = DateTime.UtcNow;
+        var ahead = marks.Where(a => a.SeriesPath == path &&
+            TabloClient.ParseDate(a.AiringDetails.Datetime).AddSeconds(a.AiringDetails.Duration) > now).ToList();
+        return Results.Ok(new
+        {
+            rule = request.Rule,
+            scheduled = ahead.Count(a => TabloSession.Records(a.Schedule.State)),
+            conflicts = ahead.Count(a => a.Schedule.State == "conflict"),
+            airings = marks.Select(ScheduleDto.From).ToList()
+        });
+    }
+    catch (Exception ex) { return RecordingFailed(ex, app.Logger, path); }
+});
+
 // ---------------------------------------------------------------------------------- downloads
 
 // Finished recordings made into files in the background (MP4s, or the recording as it was
-// broadcast), to take away and watch offline. See DownloadManager for how.
-app.MapGet("/api/downloads", () => downloads.Snapshot());
+// broadcast), to take away and watch offline. See DownloadManager for how. A read-only site has
+// none of it: nothing is listed, made or served, and the files already made wait, hidden.
+app.MapGet("/api/downloads", () => Login.ReadOnly ? DownloadsOff() : Results.Ok(downloads.Snapshot()));
 
 app.MapPost("/api/downloads", async (DownloadRequest request, CancellationToken ct) =>
 {
+    if (Login.ReadOnly) return DownloadsOff();
     var preset = DownloadManager.Presets.FirstOrDefault(p => p.Id == request.Preset);
     if (preset is null || string.IsNullOrWhiteSpace(request.Path))
         return Results.BadRequest(new { error = "Pick a recording and what to make of it." });
@@ -337,18 +399,20 @@ app.MapPost("/api/downloads", async (DownloadRequest request, CancellationToken 
 });
 
 app.MapPost("/api/downloads/{id}/retry", (string id) =>
-    downloads.Retry(id)
+    Login.ReadOnly ? DownloadsOff()
+    : downloads.Retry(id)
         ? Results.Ok(new { })
         : Results.NotFound(new { error = "That download is not waiting to be tried again." }));
 
 app.MapDelete("/api/downloads/{id}", (string id) =>
-    downloads.Delete(id) ? Results.Ok(new { }) : Results.NotFound(new { error = "That download has already gone." }));
+    Login.ReadOnly ? DownloadsOff()
+    : downloads.Delete(id) ? Results.Ok(new { }) : Results.NotFound(new { error = "That download has already gone." }));
 
 // The file itself, offered as an attachment so a browser saves it rather than playing it. The name
 // in the URL is only there for the browser's benefit; the id is what is looked up. HEAD as well as
 // GET: download managers and some players ask for the size before they fetch.
 app.MapMethods("/downloads/{id}/{name}", [HttpMethods.Get, HttpMethods.Head], (string id) =>
-    downloads.FileFor(id) is { } file
+    !Login.ReadOnly && downloads.FileFor(id) is { } file
         ? Results.File(file.Path, file.ContentType, file.Name, enableRangeProcessing: true)
         : Results.NotFound());
 
@@ -468,7 +532,36 @@ static void LoadDotEnv()
     }
 }
 
+static IResult NotASeries() =>
+    Results.BadRequest(new { error = "That is not a series in the Tablo's guide." });
+
+static IResult ReadOnlyRefusal() =>
+    Results.Json(new { error = "This site is read-only: nothing can be recorded from it." },
+        statusCode: StatusCodes.Status403Forbidden);
+
+static IResult DownloadsOff() =>
+    Results.NotFound(new { error = "Downloads are switched off on a read-only site." });
+
+/// <summary>Why a recording change did not happen, in words the page can show.</summary>
+static IResult RecordingFailed(Exception ex, ILogger log, string path)
+{
+    log.LogWarning("Recording change for {Path} failed: {Message}", path, ex.Message);
+    return ex switch
+    {
+        // A free streaming channel: the DVR has nothing it could record.
+        NotSupportedException => Results.BadRequest(new { error = ex.Message }),
+        TabloHttpException { Status: 404 } => Results.NotFound(new { error = "The Tablo no longer lists that." }),
+        TabloHttpException t => Results.Json(new { error = $"The Tablo refused that (HTTP {t.Status})." },
+            statusCode: StatusCodes.Status502BadGateway),
+        _ => Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status502BadGateway)
+    };
+}
+
 public sealed record PlayRequest(string Path, bool Live, double? Position, int? Duration);
+
+public sealed record RecordAiringRequest(string? Path, bool Record);
+
+public sealed record RecordSeriesRequest(string? Path, string? Rule);
 
 public sealed record DownloadRequest(string? Path, string? Preset);
 

@@ -33,16 +33,18 @@ decode natively.
 - **Downloads** — make any finished recording into an MP4, at 1080p or 720p, or keep it exactly as
   recorded, to save onto a laptop, tablet or phone and watch where the Tablo cannot be reached. It
   is made in the background, one at a time, and kept on the server for 30 days.
-- **Guide** — a scrolling 14-day grid, showing what is already scheduled to record. It is
-  loaded once a day, in the small hours, because a full load is the hardest thing anything
-  does to the DVR.
+- **Guide** — a scrolling 14-day grid, marking what is set to record. Pick a programme to record
+  it, or every episode (or every new one) of its series. It is loaded once a day, in the small
+  hours, because a full load is the hardest thing anything does to the DVR.
+- **Record what is on** — a **● Record** button in the player records the programme on the
+  channel you are watching, from then to its end.
 - **Multi-view** — 2–4 live channels tiled into one picture, the way a sports bar shows a
   Sunday. The server composites them into a *single* stream, so the browser decodes one video,
   not four; tap a pane — or use the arrow keys — to move the sound to it, or let it cycle between
   them on a timer, with a yellow border marking the one you are hearing. Every pane is a tuner.
 - **Free streaming channels** — the FAST channels on your account appear beside the antenna
   ones, with their own listings, marked `FREE`. They play straight from the channel's CDN,
-  so they cost no tuner and no transcode — but nothing can record them.
+  so they cost no tuner and no transcode — but this site cannot record them.
 - **Closed captions** — a `CC` button in the player whenever the broadcast carries them.
 - **Plays in the browser** — one ffmpeg per viewer, H.264/AAC in an HLS stream, with a seek bar
   that understands a recording is still being transcoded.
@@ -52,8 +54,9 @@ decode natively.
   NVIDIA Jetson's own encoder, each verified with a real test encode at startup, falling back to
   software if it fails.
 
-It is **read-only**: it plays what the DVR has and shows what is scheduled, but does not schedule
-or delete anything.
+It never deletes anything from the DVR. Run it without a sign-in (`TABLOWEB_NO_LOGIN=1`) and it is
+**read-only** as well: it plays everything and shows what is set to record, but nothing can be
+recorded and there are no downloads.
 
 Multi-view, full screen on a television: four channels, one stream, one decoder. The yellow
 border marks the pane the sound is coming from — it is drawn into the video by the server,
@@ -153,7 +156,10 @@ in**, and it is also what connects the server to the DVR:
 
 You can skip the browser step entirely by putting `TABLO_EMAIL` and `TABLO_PASSWORD` in the
 environment — useful for an unattended container — and you can drop the gate altogether with
-`TABLOWEB_NO_LOGIN=1` on a network where everyone is welcome to watch anyway.
+`TABLOWEB_NO_LOGIN=1` on a network where everyone is welcome to watch anyway. That makes the site
+read-only too: nobody can record anything or make downloads, and the downloads already made are
+hidden until the sign-in is back. Nor can anyone make the server forget its Tablo account, or
+install an update from the page.
 
 **Your Tablo password is sent to Tablo's own login service and stored, encrypted, on your own
 server. It goes nowhere else.** If you put this site on the internet, put TLS in front of it and
@@ -172,6 +178,7 @@ Everything is an environment variable and everything has a default. The commonly
 | `TABLOWEB_MAX_HEIGHT` | — | Cap the picture height, e.g. `480` |
 | `TABLOWEB_MAX_STREAMS` | `3` | Concurrent viewers |
 | `TABLOWEB_COOKIE_SECURE` | off | Set behind TLS |
+| `TABLOWEB_NO_LOGIN` | off | No sign-in, and read-only: no recording or downloads |
 | `TABLOWEB_CONFIG_DIR` | `config/` next to the binary | Credentials and keys |
 
 The full list, with what each one is really for, is in

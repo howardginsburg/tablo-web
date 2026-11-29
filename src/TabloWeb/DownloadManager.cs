@@ -249,6 +249,14 @@ public sealed class DownloadManager : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stopping)
     {
         if (Problem is not null) return;
+        if (Login.ReadOnly)
+        {
+            // Hidden, not lost: they are back when the sign-in is, and still expire on time.
+            _log.LogInformation("Downloads are off: the site is read-only (TABLOWEB_NO_LOGIN). " +
+                                "Made earlier and kept, hidden: {Count}.", _jobs.Count);
+            await ExpireLoopAsync(stopping);
+            return;
+        }
         _ = ExpireLoopAsync(stopping);
         while (!stopping.IsCancellationRequested)
         {

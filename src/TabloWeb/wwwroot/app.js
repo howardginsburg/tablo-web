@@ -10,6 +10,8 @@ const $ = (id) => document.getElementById(id);
 const state = {
   view: 'live',
   status: null,
+  // Until /api/me says otherwise: a read-only site offers no recording and no downloads.
+  readOnly: true,
   channels: [],
   channelByPath: new Map(),
   now: [],
@@ -24,7 +26,10 @@ const state = {
   // the program is still open — the scrubber has to keep working.
   media: null,          // { path, live, duration }
   play: null,           // { sessionId, offset }
-  pendingPosition: 0    // where a start/restart is heading, until it lands
+  pendingPosition: 0,   // where a start/restart is heading, until it lands
+  // The channel being watched live, and what is on it, for the player's Record button.
+  liveChannel: null,
+  liveAiring: null
 };
 
 // ---------------------------------------------------------------------------- helpers
@@ -99,6 +104,8 @@ function showBanner(message) {
 // ------------------------------------------------------------------------ navigation
 
 function setView(view) {
+  // A read-only site has no downloads, so an old link to them lands on the recordings.
+  if (view === 'downloads' && state.readOnly) view = 'recordings';
   // Downloads lives under the Recordings tab: the same section, the other side of its switch.
   const section = view === 'downloads' ? 'recordings' : view;
   state.view = view;
@@ -535,11 +542,14 @@ function renderRecordings() {
     }
 
     // Its downloads, from a button of its own so that a click anywhere else still plays it.
-    const dl = el('button', 'card-dl', '⬇');
-    dl.title = rec.state === 'finished' ? 'Make downloadable' : 'Can be made downloadable once it has finished recording';
-    dl.setAttribute('aria-label', `Downloads of ${rec.title}`);
-    dl.addEventListener('click', (event) => { event.stopPropagation(); showRecordingDownloads(rec); });
-    thumb.append(dl);
+    // A read-only site has none.
+    if (!state.readOnly) {
+      const dl = el('button', 'card-dl', '⬇');
+      dl.title = rec.state === 'finished' ? 'Make downloadable' : 'Can be made downloadable once it has finished recording';
+      dl.setAttribute('aria-label', `Downloads of ${rec.title}`);
+      dl.addEventListener('click', (event) => { event.stopPropagation(); showRecordingDownloads(rec); });
+      thumb.append(dl);
+    }
     card.append(thumb);
 
     const body = el('div', 'card-body');
@@ -593,6 +603,9 @@ const fmtFileSize = (bytes) => bytes < 1073741824 ? `${Math.max(1, Math.round(by
 function showRecordingsMode(mode) {
   // A page from before downloads existed, still in a browser's cache, has no switch to work.
   if (!$('dlPanel')) { loadRecordings(); return; }
+  // A read-only site has no downloads: just the recordings, and no switch to offer.
+  if (state.readOnly) mode = 'all';
+  if ($('recMode')) $('recMode').hidden = state.readOnly;
   state.recMode = mode;
   $('recModeAll').setAttribute('aria-pressed', String(mode === 'all'));
   $('recModeDl').setAttribute('aria-pressed', String(mode === 'downloads'));
@@ -610,6 +623,7 @@ $('recModeDl')?.addEventListener('click', () => setView('downloads'));
 
 async function loadDownloads() {
   clearTimeout(loadDownloads.timer);
+  if (state.readOnly) return;
   try {
     const { body } = await api('/api/downloads');
     const d = state.downloads;
@@ -768,9 +782,12 @@ async function changeDownload(job, action, button) {
    where it has got to. Redrawn only when a download changes state, so no percentages here — those
    live on the Downloads side. */
 let sheetRecording = null;
+// The guide programme the sheet is showing, so answers that arrive late can tell it has moved on.
+let sheetAiring = null;
 
 async function showRecordingDownloads(rec) {
   sheetRecording = rec;
+  sheetAiring = null;
   if (!state.downloads.loaded) {
     await loadDownloads();              // draws this sheet itself once the list is in
     if (state.downloads.loaded) return;
@@ -792,6 +809,8 @@ async function showRecordingDownloads(rec) {
 
   $('sheetActions').className = 'sheet-actions stack';
   $('sheetActions').replaceChildren(...(finished ? state.downloads.presets.map((p) => downloadOption(rec, p)) : []));
+  $('sheetSeries').hidden = true;
+  $('sheetNote').hidden = true;
   $('sheet').hidden = false;
 }
 
@@ -952,14 +971,15 @@ function renderGuide(start) {
       if (right - left < 2) continue;
 
       const block = el('button', 'airing');
-      if (airing.scheduleState === 'scheduled') block.classList.add('scheduled');
+      if (willRecord(airing)) block.classList.add('scheduled');
       if (airing.scheduleState === 'conflict') block.classList.add('conflict');
       if (airStart <= now && airEnd > now) block.classList.add('onair');
       block.style.left = `${left}px`;
       block.style.width = `${right - left - 3}px`;
       block.append(el('b', null, airing.title));
       block.append(el('span', null, airing.subtitle || fmtClock(new Date(airStart))));
-      if (airing.scheduleState !== 'none') block.append(el('i', 'tag'));
+      // Not for `skipped` or `unscheduled`: episodes a series rule passes over, or cancelled.
+      if (isMarked(airing)) block.append(el('i', 'tag'));
       block.addEventListener('click', () => showAiring(airing, channel));
       slots.append(block);
     }
@@ -989,8 +1009,12 @@ $('guideNow').addEventListener('click', () => {
 
 // --------------------------------------------------------------------- detail sheet
 
-function showAiring(airing, channel) {
+/* A programme from the guide: what it is, Watch live while it is on and, unless the site is
+   read-only, recording it or its whole series. `known` carries a series rule the caller already
+   has and a note to show, so a redraw after a change need not ask the Tablo again. */
+function showAiring(airing, channel, known = {}) {
   sheetRecording = null;
+  sheetAiring = airing;
   $('sheetActions').className = 'sheet-actions';
   const start = new Date(airing.start);
   const end = new Date(start.getTime() + airing.durationSeconds * 1000);
@@ -1005,23 +1029,211 @@ function showAiring(airing, channel) {
     fmtDuration(airing.durationSeconds)
   ];
   if (airing.isNew) meta.push('New');
-  if (airing.scheduleState === 'scheduled') meta.push('Scheduled to record');
+  if (willRecord(airing)) meta.push(isOnNow(airing) ? 'Recording now' : 'Scheduled to record');
   if (airing.scheduleState === 'conflict') meta.push('Recording conflict');
   $('sheetMeta').replaceChildren(...meta.map((m) => el('span', null, m)));
 
   const actions = [];
-  const now = Date.now();
-  if (start.getTime() <= now && end.getTime() > now) {
+  if (isOnNow(airing)) {
     const watch = el('button', 'primary', 'Watch live');
     watch.addEventListener('click', () => { closeSheet(); playLive(channel, airing); });
     actions.push(watch);
   }
+  if (canRecord(airing, channel)) actions.push(recordAiringButton(airing, channel));
   $('sheetActions').replaceChildren(...actions);
+
+  const conflict = airing.scheduleState === 'conflict' && canRecord(airing, channel);
+  showNote(known.note || (conflict ? conflictNote() : ''), known.note ? known.warn : conflict);
+  showSeriesChoice(airing, channel, known.rule);
   $('sheet').hidden = false;
 }
 
-function closeSheet() { $('sheet').hidden = true; sheetRecording = null; }
+function showNote(text, warn) {
+  const note = $('sheetNote');
+  note.textContent = text || '';
+  note.className = warn ? 'sheet-note warn' : 'sheet-note';
+  note.hidden = !text;
+}
+
+function closeSheet() { $('sheet').hidden = true; sheetRecording = null; sheetAiring = null; }
 $('sheetClose').addEventListener('click', closeSheet);
+
+// ------------------------------------------------------------------------- recording
+
+/* Recording from the guide and from the player. The server makes the change on the Tablo and
+   answers with the record marks it then re-read, which can include programmes other than the one
+   asked about: one more recording can put another into conflict. See TabloSession. */
+
+const airingEnd = (airing) => new Date(airing.start).getTime() + airing.durationSeconds * 1000;
+const isOnNow = (airing) => new Date(airing.start).getTime() <= Date.now() && airingEnd(airing) > Date.now();
+// A programme recording right now may be reported as `recording` rather than `scheduled`.
+const willRecord = (airing) => airing.scheduleState === 'scheduled' || airing.scheduleState === 'recording';
+const isMarked = (airing) => willRecord(airing) || airing.scheduleState === 'conflict';
+
+/* Antenna programmes that have not finished, on a site that is not read-only. Free streaming
+   channels come over the internet, so the Tablo's tuners never see them. */
+const canRecord = (airing, channel) =>
+  !state.readOnly && !!airing && !(channel && channel.isFast) && airingEnd(airing) > Date.now();
+
+function tunersBooked() {
+  const n = state.status && state.status.tuners;
+  return n === 1 ? 'The tuner is' : n === 2 ? 'Both tuners are' : n ? `All ${n} tuners are` : 'Every tuner is';
+}
+
+const conflictNote = () =>
+  `${tunersBooked()} already booked then, so this will not record unless something that overlaps is cancelled.`;
+
+const confirmStop = (airing) => confirm(`Stop recording ${airing.title}?`);
+
+/* Put the marks the server re-read on every copy of those programmes the page holds. */
+function applySchedule(marks) {
+  const byPath = new Map(marks.map((m) => [m.path, m.scheduleState]));
+  const touch = (a) => { if (a && byPath.has(a.path)) a.scheduleState = byPath.get(a.path); };
+  state.guide.airings.forEach(touch);
+  state.now.forEach((n) => touch(n.airing));
+  touch(state.liveAiring);
+  if (state.view === 'guide' && state.guide.loaded) renderGuide(state.guide.start);
+  updateRecordButton();
+}
+
+async function setRecording(airing, record) {
+  const { body } = await api('/api/record/airing', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: airing.path, record })
+  });
+  const marks = body.airings || [];
+  // Missing only if the server's guide does not hold it; then the change is all there is to go on.
+  if (!marks.some((m) => m.path === airing.path)) {
+    marks.push({ path: airing.path, scheduleState: record ? 'scheduled' : 'none' });
+  }
+  applySchedule(marks);
+  airing.scheduleState = marks.find((m) => m.path === airing.path).scheduleState;
+  // Something on now starts recording at once: Recordings loads afresh next time, with it in.
+  if (isOnNow(airing)) state.recordings = [];
+}
+
+function recordAiringButton(airing, channel) {
+  const marked = isMarked(airing);
+  const onNow = isOnNow(airing);
+  const button = el('button', 'ghost', marked ? (onNow ? 'Stop recording' : "Don't record") : '● Record');
+  button.addEventListener('click', async () => {
+    if (willRecord(airing) && onNow && !confirmStop(airing)) return;
+    button.disabled = true;
+    try {
+      await setRecording(airing, !marked);
+      if (sheetAiring === airing) showAiring(airing, channel, { rule: seriesRules.get(airing.seriesPath) });
+    } catch (err) {
+      button.disabled = false;
+      if (sheetAiring === airing) showNote(`That did not work: ${err.message}`, true);
+    }
+  });
+  return button;
+}
+
+/* A series records all its episodes, only new ones, or none — the Tablo's own three rules. */
+const SERIES_RULES = [['all', 'All episodes'], ['new', 'New episodes'], ['none', 'Off']];
+const seriesRules = new Map();      // series path → its rule, as last read or set
+
+function showSeriesChoice(airing, channel, rule) {
+  const box = $('sheetSeries');
+  if (!canRecord(airing, channel) || !airing.seriesPath) { box.hidden = true; return; }
+
+  const group = el('div', 'segmented');
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', 'Record the series');
+  const buttons = SERIES_RULES.map(([value, label]) => {
+    const button = el('button', null, label);
+    button.dataset.rule = value;
+    button.addEventListener('click', () => setSeriesRule(airing, channel, value, buttons));
+    group.append(button);
+    return button;
+  });
+  box.replaceChildren(el('span', null, 'Series'), group);
+  box.hidden = false;
+
+  markRule(buttons, rule || null);
+  if (rule) return;
+  api(`/api/record/series?path=${encodeURIComponent(airing.seriesPath)}`)
+    .then(({ body }) => {
+      seriesRules.set(airing.seriesPath, body.rule);
+      if (sheetAiring === airing) markRule(buttons, body.rule);
+    })
+    .catch((err) => { if (sheetAiring === airing) showNote(`Could not read the series: ${err.message}`, true); });
+}
+
+/* Press the button for the rule in force. Until it is known, none can be pressed. */
+function markRule(buttons, rule) {
+  for (const button of buttons) {
+    button.disabled = !rule;
+    button.setAttribute('aria-pressed', String(button.dataset.rule === rule));
+  }
+}
+
+async function setSeriesRule(airing, channel, rule, buttons) {
+  if (seriesRules.get(airing.seriesPath) === rule) return;
+  buttons.forEach((button) => { button.disabled = true; });
+  try {
+    const { body } = await api('/api/record/series', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: airing.seriesPath, rule })
+    });
+    seriesRules.set(airing.seriesPath, body.rule);
+    applySchedule(body.airings || []);
+    if (sheetAiring === airing) showAiring(airing, channel, { rule: body.rule, ...seriesNote(body) });
+  } catch (err) {
+    if (sheetAiring !== airing) return;
+    markRule(buttons, seriesRules.get(airing.seriesPath) || null);
+    showNote(`That did not work: ${err.message}`, true);
+  }
+}
+
+/* What a new rule did, over the two weeks the guide covers. */
+function seriesNote(body) {
+  if (body.rule === 'none') return { note: 'The series no longer records.' };
+  const found = body.scheduled + body.conflicts;
+  let note = `Recording ${body.rule === 'new' ? 'new episodes' : 'every episode'}: ` +
+    (found ? `${found} in the next two weeks.` : 'none in the next two weeks yet.');
+  if (body.conflicts) note += ` ${body.conflicts} clash with other recordings and will not record.`;
+  return { note, warn: body.conflicts > 0 };
+}
+
+/* The player's Record button: the programme on the channel being watched, to its end. */
+function updateRecordButton() {
+  const button = $('recBtn');
+  const airing = state.liveAiring;
+  const show = !!state.media && state.media.live && !state.media.mosaic &&
+    canRecord(airing, state.liveChannel) && isOnNow(airing);
+  button.hidden = !show;
+  if (!show) return;
+  const s = airing.scheduleState;
+  const recording = willRecord(airing);
+  button.textContent = recording ? '● Recording' : s === 'conflict' ? '● No tuner free' : '● Record';
+  button.setAttribute('aria-pressed', String(recording));
+  button.classList.toggle('conflict', s === 'conflict');
+  button.title = recording ? `Recording ${airing.title}. Press to stop.`
+    : s === 'conflict' ? `${tunersBooked()} booked, so this cannot record. Press to cancel it.`
+    : `Record ${airing.title} to the end`;
+}
+
+$('recBtn').addEventListener('click', async () => {
+  const airing = state.liveAiring;
+  const button = $('recBtn');
+  if (!airing || button.disabled) return;
+  if (willRecord(airing) && !confirmStop(airing)) return;
+  button.disabled = true;
+  try {
+    await setRecording(airing, !isMarked(airing));
+    updateRecordButton();
+  } catch (err) {
+    button.textContent = '● Could not record';
+    button.title = err.message;
+    setTimeout(updateRecordButton, 4000);
+  } finally {
+    button.disabled = false;
+  }
+});
 
 // -------------------------------------------------------------------------- player
 
@@ -1034,6 +1246,7 @@ function playLive(channel, airing) {
   showLiveTitle(channel, airing);
   $('scrub').hidden = true;
   state.media = { path: channel.path, live: true, duration: 0 };
+  updateRecordButton();
   startSession(channel.path, true, 0, 0);
 }
 
@@ -1051,6 +1264,9 @@ function showLiveTitle(channel, airing) {
   liveTitleUntil = airing
     ? new Date(airing.start).getTime() + airing.durationSeconds * 1000
     : Date.now() + 300000;
+  state.liveChannel = channel;
+  state.liveAiring = airing || null;
+  updateRecordButton();
 }
 
 /// Re-read what is on, but only once the programme in the heading has actually ended.
@@ -1083,6 +1299,10 @@ function playRecording(rec) {
 function openPlayer(title, subtitle) {
   $('playerTitle').textContent = title;
   $('playerSub').textContent = subtitle || '';
+  // Whatever opens next says whether it can be recorded; until then there is nothing to record.
+  state.liveChannel = null;
+  state.liveAiring = null;
+  $('recBtn').hidden = true;
   $('player').hidden = false;
   $('scrim').hidden = false;
   setOverlay('Asking the Tablo for the stream…');
@@ -1362,6 +1582,7 @@ function closePlayer() {
   // with every tuner in the box — until the idle reaper noticed.
   if (mv.session) teardownMosaic(true);
   state.media = null;
+  updateRecordButton();
   stopSession();
 }
 
@@ -1508,17 +1729,19 @@ $('scrubBar').addEventListener('click', (event) => {
 
 // -------------------------------------------------------------------------- start-up
 
-// Who is signed in. With TABLOWEB_NO_LOGIN there is nobody to name, so the chip stays hidden
-// rather than showing an empty one.
-(async () => {
+// Who is signed in, and whether this site can change anything. With TABLOWEB_NO_LOGIN there is
+// nobody to name, so the chip stays hidden, and the site is read-only: no recording and no
+// downloads. Asked before the first view is drawn, so that nothing appears only to vanish.
+async function loadMe() {
   try {
     const { body } = await api('/api/me');
+    state.readOnly = !!body.readOnly;
     if (!body.loginRequired || !body.name) return;
     $('whoName').textContent = body.name;
     $('whoName').title = body.device ? `${body.name} · ${body.device}` : body.name;
     $('who').hidden = false;
-  } catch { /* the page works fine without it */ }
-})();
+  } catch { /* the page works without it, read-only */ }
+}
 
 $('signOut').addEventListener('click', async (event) => {
   event.preventDefault();
@@ -1532,8 +1755,10 @@ $('signOut').addEventListener('click', async (event) => {
 // -------------------------------------------------------------------------- updates
 
 // Only the Windows install can actually apply an update (msiexec, via a Windows Service) — on
-// Docker or a Linux checkout the endpoint reports `available: false` and this stays quiet.
+// Docker or a Linux checkout the endpoint reports `available: false` and this stays quiet. So
+// does a read-only site, whose visitors could not install it.
 async function checkForUpdate() {
+  if (state.readOnly) return;
   try {
     const { body } = await api('/api/update');
     if (!body.available || !body.latestVersion) { $('updateBanner').hidden = true; return; }
@@ -1569,12 +1794,13 @@ $('updateDismiss').addEventListener('click', () => {
   $('updateBanner').hidden = true;
 });
 
-checkForUpdate();
-setInterval(checkForUpdate, 3600000);
-
-setView(location.hash.replace('#', '') || 'live');
-pollStatus();
-setInterval(pollStatus, 15000);
+loadMe().then(() => {
+  setView(location.hash.replace('#', '') || 'live');
+  pollStatus();
+  setInterval(pollStatus, 15000);
+  checkForUpdate();
+  setInterval(checkForUpdate, 3600000);
+});
 
 // Live listings age out; refresh them while that tab is open, and keep the heading of a
 // channel that is being watched honest across a programme boundary.

@@ -152,13 +152,35 @@ try, and often means the device itself is unwell rather than the channel being u
 ### Scheduling and other writes
 
 ```
-PATCH /guide/airings/456          {"scheduled": true}
+PATCH /guide/series/episodes/456  {"scheduled": true}      (any airing's path; false cancels)
 PATCH /guide/series/12            {"schedule": {"rule": "all" | "new" | "none"}}
 PATCH /recordings/airings/789     {"user_info": {"protected": true}}
 DELETE /recordings/airings/789
 ```
 
-(Implemented in `TabloClient`, though this site does not use them — it is read-only.)
+An airing's path is whatever `GET /guide/airings` listed, and its shape depends on what it is:
+`/guide/series/episodes/…` for an episode, `/guide/movies/airings/…` for a film and
+`/guide/sports/events/…` for a game. An episode's `series_path` names its series, which is where a
+rule goes; a series object reports its rule as `schedule.rule`. Every airing carries
+`schedule.state`:
+
+| State | |
+|---|---|
+| `none` | Not set to record |
+| `scheduled` | Set to record |
+| `conflict` | Set to record, but more is set to record at that time than there are tuners |
+| `skipped` | An episode its series' rule passes over, as `new` does a rerun |
+| `unscheduled` | An episode of a series with a rule, cancelled by itself; cancelling it again makes it `none` |
+
+A change can move other airings' states too, so re-read the ones that could have moved with
+`/batch` rather than reloading the guide. Most have moved by the time the `PATCH` returns, but not
+an overlapping `conflict` that a cancel frees a tuner for: that becomes `scheduled` a second or
+two later (about two seconds on a 4G DUAL), and a re-read straight away still says `conflict`.
+
+Recording something already on starts it there and then: what the tuner was showing a viewer
+before is not included. Cancelling it stops the recording, and what was recorded stays, finished.
+
+This site uses the first two to record from the guide and the player. It deletes nothing.
 
 ### Odds and ends
 

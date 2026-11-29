@@ -30,6 +30,13 @@ public static class Login
     public static bool NoLogin =>
         Environment.GetEnvironmentVariable("TABLOWEB_NO_LOGIN") is "1" or "true";
 
+    /// <summary>
+    /// A site without a sign-in is read-only as well: it plays and shows, but nothing can be
+    /// recorded and Downloads is off, since anyone who can reach the port is using it. Nor can a
+    /// visitor make the server forget its Tablo account, or install an update.
+    /// </summary>
+    public static bool ReadOnly => NoLogin;
+
     /// <summary>Paths that have to work before there is a session.</summary>
     private static bool IsPublic(PathString path) =>
         path.StartsWithSegments(PagePath) ||
@@ -70,8 +77,9 @@ public static class Login
         if (NoLogin)
         {
             app.Logger.LogWarning(
-                "TABLOWEB_NO_LOGIN is set: there is no sign-in. Anyone who can reach this port can " +
-                "browse and watch everything on the DVR.");
+                "TABLOWEB_NO_LOGIN is set: there is no sign-in, and the site is read-only. Anyone " +
+                "who can reach this port can browse and watch everything on the DVR, but nothing " +
+                "can be recorded or downloaded.");
             return;
         }
 
@@ -117,6 +125,7 @@ public static class Login
         {
             loginRequired = !NoLogin,
             signedIn = NoLogin || http.User.Identity?.IsAuthenticated == true,
+            readOnly = ReadOnly,
             name = http.User.FindFirst(ClaimTypes.Name)?.Value ?? tablo.AccountEmail,
             device = tablo.Device?.Name,
             canSaveCredentials = CredentialStore.SavingAllowed,
@@ -170,6 +179,12 @@ public static class Login
 
         app.MapPost("/api/signout", async (HttpContext http, TabloSession tablo, bool? forget) =>
         {
+            // With no sign-in, whoever asks is a visitor: forgetting would take the site off the
+            // Tablo for everyone, and let the next visitor connect it to another account.
+            if (forget == true && ReadOnly)
+                return Results.Json(new { error = "This site is read-only: it keeps the Tablo account it has." },
+                    statusCode: StatusCodes.Status403Forbidden);
+
             await http.SignOutAsync(Scheme);
             // "Forget this Tablo" is the way back out of a saved credential — otherwise the next
             // visitor would find the server already connected with someone else's account.

@@ -369,6 +369,149 @@ public sealed class TabloSession(ILogger<TabloSession> log)
             return new StorageBox(info?.Normalized());
         }, box => box.Info is not null);
 
+    // ------------------------------------------------------------------ recording
+
+    /// <summary>
+    /// Record one guide airing, or stop recording it, and bring the cached guide's record marks
+    /// up to date. Returns every airing whose mark was re-read, so a page can redraw them.
+    /// </summary>
+    public async Task<List<GuideAiring>> ScheduleAiringAsync(string airingPath, bool record, CancellationToken ct = default)
+    {
+        var cached = _guide.Peek()?.FirstOrDefault(a => a.Path == airingPath);
+        List<GuideAiring> recording = cached is not null && Records(cached.Schedule.State) ? [cached] : [];
+
+        await WithRetryAsync(async c => { await c.ScheduleAiringAsync(airingPath, record, ct); return true; }, ct);
+
+        log.LogInformation("{Action} {Title} ({Path})", record ? "Recording" : "Not recording",
+            cached?.Title ?? "an airing", airingPath);
+        // Something on now starts, or stops, recording straight away: Recordings has to look again.
+        if (cached is null || IsOnNow(cached)) _recordings.Clear();
+
+        return await RefreshScheduleAsync([airingPath], recording, ct);
+    }
+
+    /// <summary>Whether the cached guide has this airing finishing in the past.</summary>
+    public bool AiringEnded(string airingPath) =>
+        _guide.Peek()?.FirstOrDefault(a => a.Path == airingPath) is { } airing &&
+        TabloClient.ParseDate(airing.AiringDetails.Datetime) != DateTime.MinValue &&
+        EndOf(airing) <= DateTime.UtcNow;
+
+    /// <summary>
+    /// Whether this is an airing in the DVR's own guide: an episode, a film or a sports event,
+    /// whose paths differ in shape. Only those can be recorded, and only those are passed on.
+    /// </summary>
+    public bool IsGuideAiring(string path) => _guide.Peek()?.Any(a => a.Path == path) == true;
+
+    /// <summary>Whether this is the series of an airing in the DVR's own guide.</summary>
+    public bool IsGuideSeries(string path) => _guide.Peek()?.Any(a => a.SeriesPath == path) == true;
+
+    /// <summary>A series' recording rule: "all", "new" or "none".</summary>
+    public async Task<string> SeriesRuleAsync(string seriesPath, CancellationToken ct = default)
+    {
+        var series = await WithRetryAsync(c => c.GetSeriesAsync(seriesPath, ct), ct);
+        return series?.Schedule.Rule ?? series?.ScheduleRule ?? "none";
+    }
+
+    /// <summary>
+    /// Set a series' recording rule, then re-read its airings in the cached guide, which the DVR
+    /// schedules or unschedules to match.
+    /// </summary>
+    public async Task<List<GuideAiring>> SetSeriesRuleAsync(string seriesPath, string rule, CancellationToken ct = default)
+    {
+        var episodes = (_guide.Peek() ?? []).Where(a => a.SeriesPath == seriesPath).ToList();
+        var recording = episodes.Where(a => Records(a.Schedule.State)).ToList();
+
+        await WithRetryAsync(async c => { await c.SetSeriesRuleAsync(seriesPath, rule, ct); return true; }, ct);
+
+        log.LogInformation("Series {Title} ({Path}) set to record {Rule}",
+            episodes.FirstOrDefault()?.Title ?? "a series", seriesPath, rule);
+        if (episodes.Any(IsOnNow)) _recordings.Clear();
+
+        return await RefreshScheduleAsync(episodes.Select(a => a.Path), recording, ct);
+    }
+
+    /// <summary>
+    /// Correct the cached guide's record marks without reloading it. Re-reads the airings a change
+    /// was about, plus every upcoming one already marked: one more recording can push another into
+    /// conflict, and one fewer can bring it back. That is a batch call per 50 airings, where a full
+    /// guide load is hundreds. Changes made in Tablo's own apps still wait for the nightly reload.
+    /// <paramref name="recording"/> is what was set to record before the change.
+    /// </summary>
+    private async Task<List<GuideAiring>> RefreshScheduleAsync(
+        IEnumerable<string> paths, IReadOnlyCollection<GuideAiring> recording, CancellationToken ct)
+    {
+        var guide = _guide.Peek();
+        if (guide is null) return [];
+
+        var now = DateTime.UtcNow;
+        var cached = new Dictionary<string, GuideAiring>();
+        var wanted = new HashSet<string>(paths);
+        foreach (var airing in guide)
+        {
+            cached.TryAdd(airing.Path, airing);
+            if (IsMarked(airing.Schedule.State) && EndOf(airing) > now) wanted.Add(airing.Path);
+        }
+
+        var updated = new List<GuideAiring>();
+        foreach (var latest in await WithRetryAsync(c => c.GetAiringsAsync(wanted, ct), ct))
+        {
+            if (!cached.TryGetValue(latest.Path, out var airing)) continue;
+            airing.Schedule = latest.Schedule;
+            updated.Add(airing);
+        }
+
+        await AwaitFreedTunerAsync(recording, updated, ct);
+        return updated;
+    }
+
+    /// <summary>
+    /// A tuner freed by cancelling a recording goes to a conflict that overlaps it, but a second
+    /// or two after the cancel rather than at once (seen on a 4G DUAL), so the first re-read still
+    /// has the conflict. Look at those conflicts again, briefly, until the DVR moves one.
+    /// </summary>
+    private async Task AwaitFreedTunerAsync(
+        IReadOnlyCollection<GuideAiring> recording, List<GuideAiring> updated, CancellationToken ct)
+    {
+        var freed = recording.Where(a => !Records(a.Schedule.State)).ToList();
+        var waiting = updated.Where(a => a.Schedule.State == "conflict" && freed.Any(f => Overlap(f, a))).ToList();
+        for (var look = 0; look < 4 && waiting.Count > 0; look++)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1.5), ct);
+            var moved = false;
+            foreach (var latest in await WithRetryAsync(c => c.GetAiringsAsync(waiting.Select(a => a.Path), ct), ct))
+            {
+                var airing = waiting.FirstOrDefault(a => a.Path == latest.Path);
+                if (airing is null || airing.Schedule.State == latest.Schedule.State) continue;
+                airing.Schedule = latest.Schedule;
+                moved = true;
+            }
+            if (moved) return;
+        }
+    }
+
+    /// <summary>
+    /// Set to record: <c>scheduled</c>, or <c>recording</c>, taken to mean the same should a DVR
+    /// report it. The other states are <c>none</c>, <c>conflict</c> (set to record, but no tuner
+    /// is free), and for an episode of a series that has a rule, <c>skipped</c> (the rule passes
+    /// over it, as "new" does a rerun) and <c>unscheduled</c> (cancelled by itself).
+    /// </summary>
+    internal static bool Records(string state) => state is "scheduled" or "recording";
+
+    private static bool IsMarked(string state) => Records(state) || state == "conflict";
+
+    private static bool Overlap(GuideAiring a, GuideAiring b) =>
+        TabloClient.ParseDate(a.AiringDetails.Datetime) < EndOf(b) &&
+        TabloClient.ParseDate(b.AiringDetails.Datetime) < EndOf(a);
+
+    private static DateTime EndOf(GuideAiring airing) =>
+        TabloClient.ParseDate(airing.AiringDetails.Datetime).AddSeconds(airing.AiringDetails.Duration);
+
+    private static bool IsOnNow(GuideAiring airing)
+    {
+        var now = DateTime.UtcNow;
+        return TabloClient.ParseDate(airing.AiringDetails.Datetime) <= now && EndOf(airing) > now;
+    }
+
     /// <summary>
     /// How long to wait before another go at a guide that came back incomplete. Long enough
     /// that a busy device is left alone — a guide load is hundreds of calls and hammering it is
@@ -479,6 +622,9 @@ internal sealed class Cache<T>(TimeSpan lifetime) where T : class
 
     public bool HasValue => _value is not null;
     public bool Fresh => _value is not null && DateTime.UtcNow - _loadedUtc < lifetime;
+
+    /// <summary>Whatever is held now, fresh or not. Never loads.</summary>
+    public T? Peek() => _value;
 
     /// <summary>How soon to try again after a load that came back empty.</summary>
     private static readonly TimeSpan RetrySoon = TimeSpan.FromSeconds(30);

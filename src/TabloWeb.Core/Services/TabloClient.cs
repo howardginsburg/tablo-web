@@ -602,6 +602,25 @@ public sealed class TabloClient
     }
 
     /// <summary>
+    /// Re-read particular guide airings, for their schedule state after a change: one batch call
+    /// per 50, where a full guide load is hundreds. Anything that does not parse is left out.
+    /// </summary>
+    public async Task<List<GuideAiring>> GetAiringsAsync(IEnumerable<string> paths, CancellationToken ct = default)
+    {
+        var airings = new List<GuideAiring>();
+        foreach (var (path, value) in await BatchAsync(paths, ct))
+        {
+            try
+            {
+                var airing = value.Deserialize<GuideAiring>(Json);
+                if (airing is not null) { airing.Path = path; airings.Add(airing); }
+            }
+            catch { /* skip malformed */ }
+        }
+        return airings;
+    }
+
+    /// <summary>
     /// Ask the device to start a stream. Works for both recording paths and channel paths —
     /// and for a FAST channel, which streams from the channel partner's CDN and never touches
     /// the DVR or a tuner at all.

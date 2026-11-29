@@ -73,6 +73,26 @@ again after a restart. The rest of the site works while it runs.
 than because the endpoint is missing. A failed read is retried after 30 seconds rather than being
 cached, so it heals itself; the log line records what the device actually said.
 
+## Recording
+
+**There is no ● Record button.**
+The site is read-only (`TABLOWEB_NO_LOGIN` is set), the channel is a free streaming one, the
+channel has no listings, or the programme has finished. In the player it is also absent during
+multi-view and while playing a recording.
+
+**A programme is amber, or the player says ● No tuner free.**
+More is set to record at that time than the Tablo has tuners, so this one will not record. Cancel
+something that overlaps it, in the guide, and it will.
+
+**A recording is missing the start of the programme.**
+It was set to record once the programme had begun, from the player or the guide, and a recording
+starts when it is asked for: the Tablo keeps nothing of what was on before, even if someone was
+watching it. To have all of a programme, set it to record before it starts.
+
+**Something set to record in Tablo's own app is not marked in the guide.**
+The guide is loaded once a day, so changes made elsewhere show after the next daily reload
+(`TABLOWEB_GUIDE_HOUR`). Changes made here show straight away.
+
 ## Playback
 
 **"Transcoding failed to start."**
