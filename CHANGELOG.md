@@ -1,5 +1,63 @@
 # Changelog
 
+## 2026-12-27 — Upcoming, guide search, channel keys, deleting, and the Tablo's health
+
+- **Recordings can be deleted.** **🗑** on a recording's artwork deletes it from the Tablo after a
+  confirmation. Not while it is still recording or a download is copying it, never on a read-only
+  site, and only a path the Tablo lists among its recordings is passed on. Downloads made from it
+  stay. The site used never to delete anything; see
+  [docs/configuration.md](docs/configuration.md#recording).
+- **Recordings › Upcoming** lists everything set to record over the next two weeks, soonest first
+  and a day at a time, with conflicts in amber and counted at the top. A row opens the same choices
+  as the guide. It is there on a read-only site too, without them. See
+  [docs/configuration.md](docs/configuration.md#recording).
+- **Recordings set or cancelled in Tablo's own apps show within five minutes**, in the guide and
+  under Upcoming, instead of after the nightly guide reload. Every five minutes the server reads
+  the Tablo's own upcoming list (`GET /views/guide/upcoming?lh`, as documented by TabloView) and
+  re-reads the airings on it and the ones it had marked: a request and a batch call. **↻ Refresh**
+  asks straight away, and on the recordings side re-reads the recordings from the Tablo. The
+  Recordings tab now asks for the list each time it is opened, rather than keeping its first copy
+  until the page was reloaded.
+- **Guide search.** A search box above the guide looks through all two weeks by words in the title
+  or the line under it (episode, a film's year, the teams), and **Movies**, **Sports** and **New**
+  list those, with or without words. From the server's memory: typing asks the Tablo nothing.
+- **Antenna only** leaves the free streaming channels out of Live TV, Multi-view, the Guide and its
+  search, and channel up and down. Remembered per browser.
+- **Player keys:** ↑ ↓ change channel while watching live, tuned once the presses stop (Enter tunes
+  now, Escape stays put); ← → skip ten seconds in a recording, or within what a live stream holds.
+- **`/healthz/tablo`** is the DVR's health for a monitor such as Uptime Kuma: 503, with the reason,
+  when the Tablo has not answered for 5 minutes, or the guide has not loaded completely within 30
+  minutes of starting or for 27 hours since. It asks the Tablo nothing itself. The page shows the
+  same reason in a banner, with the status dot red; `/healthz` is unchanged. See
+  [docs/docker.md](docs/docker.md#health).
+- **Device requests with a query string are signed over the bare path**, which is what the Tablo
+  checks; none were sent before.
+- An airing's `conflicted` state, reported on some Tablos, is read as `conflict`.
+
+## 2026-11-28 — Recording from the guide and the player; no sign-in means read-only
+
+- **Recording from the guide.** A programme that has not finished offers **● Record** /
+  **Don't record**, and one in a series offers the series: **All episodes**, **New episodes** or
+  **Off** — the Tablo's own three rules, with the one in force pressed. See
+  [docs/configuration.md](docs/configuration.md#recording).
+- **● Record in the player** records the programme on the channel being watched live, from then
+  to its end, and pressing it again stops it, keeping what was recorded. Nothing is recorded from
+  free streaming channels or channels without listings.
+- **The guide's marks stay right.** After a change the server re-reads, with a few batch calls
+  rather than a guide reload, the programmes it can have moved: the one changed or the series'
+  episodes, and everything already set to record, which one more recording can push into
+  conflict. A cancel's freed tuner reaches an overlapping conflict a second or two later, so the
+  server waits for that too. Conflicts show amber in the guide and as **● No tuner free** in the
+  player; episodes a series rule passes over are no longer marked as if set to record.
+- **`TABLOWEB_NO_LOGIN` now makes the site read-only.** Anyone who can reach it is using it, so
+  nothing can be recorded and Downloads is switched off: no ⬇ buttons, no Downloads side to the
+  Recordings tab, and the downloads already made are hidden — kept on the server, still expiring
+  on time, and back when the sign-in is. Nor can a visitor make the server forget its Tablo
+  account (`/api/signout?forget=true`) or, on Windows, install an update; the update banner is
+  not shown. The server refuses those requests too.
+- **The player's buttons** (Record, CC and close) stay together on the right whichever are showing.
+- **docs/protocol.md** gives the real shapes of airing paths, which the scheduling calls take.
+
 ## 2026-11-28 — Downloads
 
 - **Recordings › Downloads.** Press ⬇ on a finished recording and choose 1080p, 720p or Original.

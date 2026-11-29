@@ -62,7 +62,9 @@ public sealed record RecordingDto(
 
 public sealed record AiringDto(
     string Path, string ChannelPath, string Title, string? Subtitle, string Description,
-    string Start, int DurationSeconds, string ScheduleState, bool IsNew, bool IsMovie, int? Year)
+    string Start, int DurationSeconds, string ScheduleState, bool IsNew, bool IsMovie, int? Year,
+    /// <summary>The series it belongs to, which can be set to record; null for a film or sport.</summary>
+    string? SeriesPath)
 {
     public static AiringDto? From(GuideAiring a)
     {
@@ -86,7 +88,7 @@ public sealed record AiringDto(
             a.Description, start, a.AiringDetails.Duration,
             a.Schedule.State,
             a.Qualifiers.Contains("new", StringComparer.OrdinalIgnoreCase),
-            a.MovieAiring is not null, a.MovieAiring?.ReleaseYear);
+            a.MovieAiring is not null, a.MovieAiring?.ReleaseYear, a.SeriesPath);
     }
 
     public DateTime StartUtc => TabloClient.ParseDate(Start);
@@ -101,10 +103,18 @@ public sealed record StatusDto(
     string? Firmware, int Tuners, bool GuideReady, double? GuideProgress,
     long StorageTotalBytes, long StorageFreeBytes, int ActiveStreams,
     /// <summary>No Tablo account has been given yet, so the page should offer the sign-in.</summary>
-    bool NeedsSetup);
+    bool NeedsSetup,
+    /// <summary>What is wrong with the DVR (see TabloSession.Problem), or null when nothing is.</summary>
+    string? Problem);
 
 public sealed record PlayDto(
     string SessionId, string Url, bool Live, double OffsetSeconds, int DurationSeconds);
+
+/// <summary>An airing's record mark as the DVR has it: none, scheduled or conflict.</summary>
+public sealed record ScheduleDto(string Path, string ScheduleState)
+{
+    public static ScheduleDto From(GuideAiring a) => new(a.Path, a.Schedule.State);
+}
 
 /// <summary>The Downloads list, with what the page needs to offer a new one and explain the rest.</summary>
 public sealed record DownloadsDto(

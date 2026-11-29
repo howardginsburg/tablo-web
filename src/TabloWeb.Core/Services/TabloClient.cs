@@ -47,6 +47,13 @@ public sealed class TabloClient
     public TabloDevice? Device { get; private set; }
     public ServerInfo? ServerInfo { get; private set; }
 
+    /// <summary>
+    /// Raised for every attempt at a device request: true when the DVR answered, false when it did
+    /// not (refused, timed out) or answered 500 or more, which is how a busy or failing box says it
+    /// cannot help. Lets the owner notice a DVR that has gone quiet without asking it anything.
+    /// </summary>
+    public event Action<bool>? DeviceContact;
+
     private string DeviceBase => Device?.Url.TrimEnd('/')
         ?? throw new InvalidOperationException("No device selected.");
 
@@ -160,7 +167,11 @@ public sealed class TabloClient
         req.Headers.TryAddWithoutValidation("Date", date);
         req.Headers.TryAddWithoutValidation("User-Agent", DeviceUserAgent);
         req.Headers.Accept.ParseAdd("*/*");
-        req.Headers.TryAddWithoutValidation("Authorization", DeviceAuth(method.Method, path, msg, date));
+        // The signature covers the bare path. A query string goes with the request but stays out
+        // of the signature, or the device answers 401.
+        var query = path.IndexOf('?');
+        var bare = query < 0 ? path : path[..query];
+        req.Headers.TryAddWithoutValidation("Authorization", DeviceAuth(method.Method, bare, msg, date));
         req.Headers.TryAddWithoutValidation("Lighthouse", _lighthouse);
         return req;
     }
@@ -179,17 +190,27 @@ public sealed class TabloClient
             var req = BuildDeviceRequest(method, path, jsonBody);
             try
             {
-                return await _http.SendAsync(req, ct);
+                var res = await _http.SendAsync(req, ct);
+                DeviceContact?.Invoke((int)res.StatusCode < 500);
+                return res;
             }
             catch (HttpRequestException) when (i < attempts - 1)
             {
+                DeviceContact?.Invoke(false);
                 req.Dispose();
                 await Task.Delay(300, ct);
             }
             catch (TaskCanceledException) when (i < attempts - 1 && !ct.IsCancellationRequested)
             {
+                DeviceContact?.Invoke(false);
                 req.Dispose();   // per-request timeout, not a caller cancel
                 await Task.Delay(300, ct);
+            }
+            catch (Exception ex) when (ex is HttpRequestException ||
+                                       ex is TaskCanceledException && !ct.IsCancellationRequested)
+            {
+                DeviceContact?.Invoke(false);   // the last attempt, on its way out
+                throw;
             }
         }
     }
@@ -602,6 +623,64 @@ public sealed class TabloClient
     }
 
     /// <summary>
+    /// Re-read particular guide airings, for their schedule state after a change: one batch call
+    /// per 50, where a full guide load is hundreds. Anything that does not parse is left out.
+    /// </summary>
+    public async Task<List<GuideAiring>> GetAiringsAsync(IEnumerable<string> paths, CancellationToken ct = default)
+    {
+        var airings = new List<GuideAiring>();
+        foreach (var (path, value) in await BatchAsync(paths, ct))
+        {
+            try
+            {
+                var airing = value.Deserialize<GuideAiring>(Json);
+                if (airing is not null) { airing.Path = path; airings.Add(airing); }
+            }
+            catch { /* skip malformed */ }
+        }
+        return airings;
+    }
+
+    /// <summary>
+    /// What the Tablo has set to record from now on, whichever app set it: the list Tablo's own
+    /// apps show as upcoming, in one request where the guide would take hundreds. Each entry is
+    /// whatever the Tablo identifies the airing by, a path or a number. Documented by TabloView
+    /// (github.com/JoeDV/TabloView, TABLO-API.md) as <c>[{"key": date, "contents": [ids]}]</c>;
+    /// the <c>?lh</c> is what the current apps send, and brings in free streaming recordings too.
+    /// </summary>
+    public async Task<List<string>> GetUpcomingAsync(CancellationToken ct = default)
+    {
+        using var res = await SendDeviceAsync(HttpMethod.Get, "/views/guide/upcoming?lh", null, ct);
+        var text = await res.Content.ReadAsStringAsync(ct);
+        if (!res.IsSuccessStatusCode) throw new TabloHttpException((int)res.StatusCode, text);
+
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(text) ? "[]" : text);
+        if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            throw new InvalidOperationException(
+                "The upcoming list is not the expected shape: " + (text.Length > 200 ? text[..200] : text));
+
+        var ids = new List<string>();
+        foreach (var day in doc.RootElement.EnumerateArray())
+        {
+            if (day.ValueKind != JsonValueKind.Object ||
+                !day.TryGetProperty("contents", out var contents) || contents.ValueKind != JsonValueKind.Array)
+                continue;
+            foreach (var item in contents.EnumerateArray())
+            {
+                var id = item.ValueKind switch
+                {
+                    JsonValueKind.String => item.GetString(),
+                    JsonValueKind.Number => item.GetRawText(),
+                    JsonValueKind.Object when item.TryGetProperty("path", out var p) => p.GetString(),
+                    _ => null
+                };
+                if (!string.IsNullOrWhiteSpace(id)) ids.Add(id);
+            }
+        }
+        return ids;
+    }
+
+    /// <summary>
     /// Ask the device to start a stream. Works for both recording paths and channel paths —
     /// and for a FAST channel, which streams from the channel partner's CDN and never touches
     /// the DVR or a tuner at all.
@@ -619,11 +698,15 @@ public sealed class TabloClient
         return DevicePostAsync<WatchResponse>(path.TrimEnd('/') + "/watch", "", ct);
     }
 
-    /// <summary>Delete a recording (path like /recordings/series/episodes/NNN).</summary>
+    /// <summary>
+    /// Delete a recording (path like /recordings/series/episodes/NNN). One the Tablo no longer has
+    /// (404) counts as deleted: something else got there first.
+    /// </summary>
     public async Task DeleteRecordingAsync(string path, CancellationToken ct = default)
     {
         using var res = await SendDeviceAsync(HttpMethod.Delete, path, null, ct);
-        res.EnsureSuccessStatusCode();
+        if (!res.IsSuccessStatusCode && res.StatusCode != System.Net.HttpStatusCode.NotFound)
+            throw new TabloHttpException((int)res.StatusCode, await res.Content.ReadAsStringAsync(ct));
     }
 
     /// <summary>

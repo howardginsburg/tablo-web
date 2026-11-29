@@ -117,6 +117,14 @@ main { padding: 16px; max-width: 1600px; margin: 0 auto; }
 
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
 
+/* Antenna only: a plain switch beside a view's other controls. */
+.check {
+  display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13.5px;
+  cursor: pointer; user-select: none; white-space: nowrap;
+}
+.check:hover { color: var(--text); }
+.check input { accent-color: var(--accent); margin: 0; }
+
 /* -------------------------------------------------------------------- cards */
 
 .cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
@@ -182,6 +190,10 @@ main { padding: 16px; max-width: 1600px; margin: 0 auto; }
   line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center;
 }
 .card-dl:hover { border-color: var(--accent); color: var(--accent); }
+/* 🗑 opposite it: delete the recording from the Tablo, after asking. */
+.card-dl.card-del { left: 8px; right: auto; font-size: 15px; }
+.card-dl.card-del:hover { border-color: var(--bad); color: var(--bad); }
+.card.deleting { opacity: .45; pointer-events: none; }
 
 .badge.dl { background: #1b2a3d; color: var(--accent); }
 .badge.dl.ready { background: #14361f; color: var(--good); }
@@ -260,6 +272,33 @@ a.primary { display: inline-block; text-decoration: none; }
 
 .nowline { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); z-index: 5; pointer-events: none; }
 
+/* ----------------------------------------------------------------- listings */
+
+/* Upcoming and the guide search: programmes as a list, a day at a time. */
+.listing { display: flex; flex-direction: column; gap: 6px; }
+.listing-day { font-size: 13px; font-weight: 600; color: var(--muted); margin: 14px 0 2px; }
+.listing-day:first-child { margin-top: 0; }
+.listing-row {
+  display: grid; grid-template-columns: 8px 150px 120px minmax(0, 1fr) auto; align-items: center;
+  gap: 12px; width: 100%; text-align: left; cursor: pointer;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px;
+}
+.listing-row:hover { border-color: var(--accent); }
+.listing-row .mark { width: 8px; height: 8px; border-radius: 50%; }
+.listing-row .mark.scheduled { background: var(--good); }
+.listing-row .mark.conflict { background: var(--warn); }
+.listing-row .when { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.listing-row .chan { justify-self: start; white-space: nowrap; }
+.listing-row .what { min-width: 0; }
+.listing-row .what b,
+.listing-row .what small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.listing-row .what b { font-weight: 600; }
+.listing-row .what small { color: var(--muted); font-size: 12.5px; }
+.listing-row .tags { display: flex; gap: 6px; }
+.badge.conflict { background: #3a2f10; color: var(--warn); }
+.badge.onnow { background: #17293a; color: var(--accent); }
+.mv-hint .warn { color: var(--warn); }
+
 /* ------------------------------------------------------------------- player */
 
 .scrim { position: fixed; inset: 0; background: #000000cc; z-index: 50; }
@@ -275,11 +314,15 @@ a.primary { display: inline-block; text-decoration: none; }
 .player-title span { font-size: 12.5px; color: var(--muted); }
 .close { margin-left: auto; padding: 5px 10px; }
 
-/* The captions toggle sits with the close button; whichever of the two comes first takes the
-   gap, so the pair stays together on the right whether or not captions are on offer. */
-.cc { margin-left: auto; padding: 5px 10px; font-weight: 700; letter-spacing: .5px; }
-.cc + .close { margin-left: 8px; }
+/* The player's buttons stay together on the right, whichever of them are showing. */
+.player-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.cc { padding: 5px 10px; font-weight: 700; letter-spacing: .5px; }
 .cc[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #051016; }
+
+/* Record what is on: red while it records, amber when no tuner is free for it. */
+.rec { padding: 5px 10px; font-weight: 600; white-space: nowrap; }
+.rec[aria-pressed="true"] { color: var(--bad); border-color: var(--bad); }
+.rec.conflict { color: var(--warn); border-color: var(--warn); }
 
 /* Broadcast captions arrive as a wall of white on nothing; a box behind them is what makes
    them readable over a bright picture, and 608 text is monospaced by convention. */
@@ -397,6 +440,11 @@ video::cue {
 .sheet-meta { color: var(--muted); font-size: 12.5px; margin-top: 10px; display: flex; gap: 10px; flex-wrap: wrap; }
 .sheet-actions { margin-top: 14px; display: flex; gap: 8px; }
 .sheet-actions.stack { flex-direction: column; align-items: stretch; gap: 10px; }
+.sheet-series { margin-top: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sheet-series > span { color: var(--muted); font-size: 13px; }
+.sheet-note { margin-top: 10px; font-size: 13px; color: var(--muted); }
+.sheet-note.warn { color: var(--warn); }
+.segmented button:disabled { opacity: .55; cursor: default; }
 
 @media (max-width: 640px) {
   .topbar { gap: 10px; padding: 0 10px; }
@@ -406,4 +454,9 @@ video::cue {
   main { padding: 12px 10px; }
   .player { inset: 0; max-width: none; border-radius: 0; border: 0; }
   .guide-times, .guide-row { grid-template-columns: 76px 1fr; }
+  /* A row becomes the time and channel over the programme, the mark down the side. */
+  .listing-row { grid-template-columns: 8px auto minmax(0, 1fr); gap: 4px 10px; }
+  .listing-row .mark { grid-row: 1 / span 3; align-self: start; margin-top: 6px; }
+  .listing-row .what, .listing-row .tags { grid-column: 2 / -1; }
+  .listing-row .tags:empty { display: none; }
 }

@@ -131,6 +131,13 @@ public sealed class DownloadManager : BackgroundService
             RetentionDays, UsedBytes(), FreeBytes(_root), items, Problem);
     }
 
+    /// <summary>
+    /// Whether a download still has this recording to copy off the Tablo, or is copying it now.
+    /// Converting works from the copy, so by then the recording itself is no longer needed.
+    /// </summary>
+    public bool NeedsRecording(string recordingPath) =>
+        _jobs.Values.Any(j => j.RecordingPath == recordingPath && j.State is DownloadState.Queued or DownloadState.Copying);
+
     public DownloadDto ToDto(DownloadJob job)
     {
         var queued = _jobs.Values.Where(j => j.State == DownloadState.Queued).OrderBy(j => j.CreatedUtc).ToList();
@@ -249,6 +256,14 @@ public sealed class DownloadManager : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stopping)
     {
         if (Problem is not null) return;
+        if (Login.ReadOnly)
+        {
+            // Hidden, not lost: they are back when the sign-in is, and still expire on time.
+            _log.LogInformation("Downloads are off: the site is read-only (TABLOWEB_NO_LOGIN). " +
+                                "Made earlier and kept, hidden: {Count}.", _jobs.Count);
+            await ExpireLoopAsync(stopping);
+            return;
+        }
         _ = ExpireLoopAsync(stopping);
         while (!stopping.IsCancellationRequested)
         {

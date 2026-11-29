@@ -48,6 +48,9 @@
     <div class="viewhead">
       <h1>On now</h1>
       <input type="search" id="liveSearch" class="search" placeholder="Filter channels…" autocomplete="off">
+      <!-- Leaves the free streaming channels out of Live TV, Multi-view and the Guide alike, and out
+           of channel up and down; remembered by this browser. Only shown when there are some. -->
+      <label class="check antenna-only" hidden><input type="checkbox"> Antenna only</label>
     </div>
     <div class="cards" id="liveList"></div>
   </section>
@@ -57,6 +60,7 @@
     <div class="viewhead">
       <h1>Multi-view <span class="count" id="mvCount"></span></h1>
       <div class="viewtools">
+        <label class="check antenna-only" hidden><input type="checkbox"> Antenna only</label>
         <button id="mvStart" class="ghost" disabled>Start multi-view</button>
       </div>
     </div>
@@ -69,11 +73,16 @@
   <section class="view" id="view-recordings" hidden>
     <div class="viewhead">
       <h1>Recordings <span class="count" id="recCount"></span></h1>
-      <!-- Downloads lives under Recordings: the same tab, the other side of this switch. -->
-      <div class="segmented" role="group" aria-label="Show">
+      <!-- Recordings has three sides: what is recorded, what is set to record, and the downloads
+           made from the recordings. A read-only site has no downloads, so no third side. -->
+      <div class="segmented" id="recMode" role="group" aria-label="Show">
         <button id="recModeAll" aria-pressed="true">All recordings</button>
+        <button id="recModeUp" aria-pressed="false">Upcoming <span class="count" id="upCount"></span></button>
         <button id="recModeDl" aria-pressed="false">Downloads <span class="count" id="dlCount"></span></button>
       </div>
+      <!-- Asks the Tablo again now, for whatever another app has changed: the recordings, or what
+           is set to record. Downloads keep themselves up to date. -->
+      <button class="ghost" id="recRefresh" title="Ask the Tablo again now">↻ Refresh</button>
       <div class="viewtools" id="recTools">
         <select id="recSort" class="select" aria-label="Sort recordings">
           <option value="date">Newest first</option>
@@ -84,6 +93,10 @@
       </div>
     </div>
     <div class="cards recordings" id="recList"></div>
+    <div id="upPanel" hidden>
+      <p class="mv-hint" id="upHint"></p>
+      <div class="listing" id="upList"></div>
+    </div>
     <div id="dlPanel" hidden>
       <p class="mv-hint" id="dlHint"></p>
       <div class="cards recordings" id="dlList"></div>
@@ -94,7 +107,17 @@
   <section class="view" id="view-guide" hidden>
     <div class="viewhead">
       <h1>Guide</h1>
-      <div class="viewtools">
+      <!-- A search, or a kind other than All, swaps the grid for a list of what matches over the
+           whole two weeks. -->
+      <input type="search" id="guideSearch" class="search" placeholder="Search the guide…" autocomplete="off" aria-label="Search the guide">
+      <div class="segmented" id="guideKind" role="group" aria-label="Show only">
+        <button data-kind="" aria-pressed="true">All</button>
+        <button data-kind="movies" aria-pressed="false">Movies</button>
+        <button data-kind="sports" aria-pressed="false">Sports</button>
+        <button data-kind="new" aria-pressed="false">New</button>
+      </div>
+      <label class="check antenna-only" hidden><input type="checkbox"> Antenna only</label>
+      <div class="viewtools" id="guideTools">
         <select id="guideDay" class="select" aria-label="Day"></select>
         <div class="nudge">
           <button id="guidePrev" class="ghost" title="Back two hours">‹</button>
@@ -111,6 +134,10 @@
       <div class="guide-times" id="guideTimes"></div>
       <div class="guide-body" id="guideBody"></div>
     </div>
+    <div id="guideResults" hidden>
+      <p class="mv-hint" id="guideResultsHint"></p>
+      <div class="listing" id="guideResultsList"></div>
+    </div>
   </section>
 </main>
 
@@ -121,13 +148,18 @@
       <strong id="playerTitle"></strong>
       <span id="playerSub"></span>
     </div>
-    <!-- Broadcast captions ride inside the video as EIA-608 data; they only become a track
-         once the player has actually seen some, so this stays hidden until then. -->
-    <button class="ghost cc" id="ccBtn" title="Closed captions" hidden aria-pressed="false">CC</button>
-    <button class="ghost close" id="playerClose" title="Close player">✕</button>
+    <div class="player-actions">
+      <!-- Records what is on. Only for an antenna channel with listings, and never on a
+           read-only site. -->
+      <button class="ghost rec" id="recBtn" hidden aria-pressed="false">● Record</button>
+      <!-- Broadcast captions ride inside the video as EIA-608 data; they only become a track
+           once the player has actually seen some, so this stays hidden until then. -->
+      <button class="ghost cc" id="ccBtn" title="Closed captions" hidden aria-pressed="false">CC</button>
+      <button class="ghost close" id="playerClose" title="Close player">✕</button>
+    </div>
   </div>
 
-  <div class="player-stage" id="playerStage" title="Double-click or press F for full screen">
+  <div class="player-stage" id="playerStage" title="Double-click or press F for full screen. ← → skip 10 seconds; ↑ ↓ change channel on live TV.">
     <video id="video" playsinline controls></video>
     <div class="player-overlay" id="playerOverlay"><div class="spinner"></div><span id="playerMsg">Starting the transcoder…</span></div>
   </div>
@@ -174,6 +206,9 @@
   <p id="sheetDesc"></p>
   <div class="sheet-meta" id="sheetMeta"></div>
   <div class="sheet-actions" id="sheetActions"></div>
+  <!-- A programme's series and how much of it records: all episodes, new ones, or none. -->
+  <div class="sheet-series" id="sheetSeries" hidden></div>
+  <div class="sheet-note" id="sheetNote" hidden></div>
 </div>
 
 <script src="vendor/hls.min.js"></script>

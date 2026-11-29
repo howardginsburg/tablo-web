@@ -188,3 +188,27 @@ make a Tablo stop answering altogether for ten minutes.
 anything. That is deliberate: a Tablo that is unreachable, or still loading its guide, is not the
 container being unhealthy, and a health check that fails then would restart the app into exactly
 the loop it should be avoiding.
+
+`/healthz/tablo` is the DVR's health, for a monitor such as Uptime Kuma rather than the
+container's healthcheck. It answers 200 while all is well and 503 when:
+
+- the Tablo has not answered anything for 5 minutes (a request that gets no reply, or a reply of
+  500 or more, is not an answer), or the server has not been able to connect to it for as long;
+- the guide has not loaded completely within 30 minutes of the server starting, or its last
+  complete load is more than 27 hours old: a day, plus the hours a failed nightly reload spends
+  retrying;
+- nobody has signed in to a Tablo account.
+
+```json
+{
+  "ok": false,
+  "problem": "The Tablo has not answered for 7 minutes.",
+  "lastAnswer": "2026-12-27T17:55:02Z",
+  "guideLoaded": "2026-12-27T08:02:09Z"
+}
+```
+
+It asks the Tablo nothing itself. It goes by the calls the server makes anyway, which include
+fetching the recordings list every two minutes, so it can be polled as often as a monitor likes.
+Like `/healthz` it needs no sign-in, and it gives away nothing but those times and the reason. The
+page shows the same reason in a banner, with the status dot red.

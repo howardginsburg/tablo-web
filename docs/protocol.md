@@ -68,11 +68,13 @@ HashKey    6l8jU5N43cEilqItmT3U2M2PFM3qPziilXqau9ys
 DeviceKey  ljpg6ZkwShVv8aI12E2LP55Ep8vq1uYDPvX0DdTB
 ```
 
-Three things will bite you here:
+Four things will bite you here:
 
 - **The `Date` header is part of the signature.** Rebuild it, and the signature, on every retry.
 - **The body must actually be sent** for anything signed over `md5(body)` — a `POST` whose body
   you dropped is a 401, not an empty request.
+- **A query string stays out of the signature.** `PATH` is the bare path: send `?lh` in the URL
+  but sign without it, or the answer is a 401.
 - **A missing `User-Agent` is a 403**, even on endpoints that need no authentication at all. .NET's
   `HttpClient` sends none by default, which makes a healthy DVR look like a dead one.
 
@@ -152,13 +154,54 @@ try, and often means the device itself is unwell rather than the channel being u
 ### Scheduling and other writes
 
 ```
-PATCH /guide/airings/456          {"scheduled": true}
+PATCH /guide/series/episodes/456  {"scheduled": true}      (any airing's path; false cancels)
 PATCH /guide/series/12            {"schedule": {"rule": "all" | "new" | "none"}}
-PATCH /recordings/airings/789     {"user_info": {"protected": true}}
-DELETE /recordings/airings/789
+PATCH /recordings/series/episodes/789  {"user_info": {"protected": true}}
+DELETE /recordings/series/episodes/789                     (200 or 204; 404 if already gone)
 ```
 
-(Implemented in `TabloClient`, though this site does not use them — it is read-only.)
+An airing's path is whatever `GET /guide/airings` listed, and its shape depends on what it is:
+`/guide/series/episodes/…` for an episode, `/guide/movies/airings/…` for a film and
+`/guide/sports/events/…` for a game. An episode's `series_path` names its series, which is where a
+rule goes; a series object reports its rule as `schedule.rule`. Every airing carries
+`schedule.state`:
+
+| State | |
+|---|---|
+| `none` | Not set to record |
+| `scheduled` | Set to record |
+| `conflict` | Set to record, but more is set to record at that time than there are tuners |
+| `skipped` | An episode its series' rule passes over, as `new` does a rerun |
+| `unscheduled` | An episode of a series with a rule, cancelled by itself; cancelling it again makes it `none` |
+
+A change can move other airings' states too, so re-read the ones that could have moved with
+`/batch` rather than reloading the guide. Most have moved by the time the `PATCH` returns, but not
+an overlapping `conflict` that a cancel frees a tuner for: that becomes `scheduled` a second or
+two later (about two seconds on a 4G DUAL), and a re-read straight away still says `conflict`.
+
+Recording something already on starts it there and then: what the tuner was showing a viewer
+before is not included. Cancelling it stops the recording, and what was recorded stays, finished.
+
+This site uses the first two to record from the guide and the player, and the `DELETE` to delete a
+recording, with a recording's path as `GET /recordings/airings` listed it.
+
+### What is set to record
+
+```
+GET /views/guide/upcoming?lh   → [{"key": <day>, "contents": [<airing ID>, …]}, …]
+```
+
+The list Tablo's own apps show as upcoming: everything set to record from now on, day by day,
+whichever app set it, in one request where the guide would take hundreds. It names airings by
+their cloud guide ID, not their path. On a 4G DUAL (2.2.58) an antenna airing reads
+`LH-CEP000031286063-S21249_053_01-T1798394400`: `S21249_053_01` is the channel's
+`channel_identifier` (on the channel objects from `/guide/channels`, and the cloud lineup's
+`identifier`) and `1798394400` the start in Unix seconds, which together find the airing in the
+guide. It does not give their state, so this site reads the list every five minutes and re-reads
+the airings on it, and the ones it had marked, with `/batch`. Free streaming recordings, which the
+`?lh` brings in, are on it too.
+[TabloView](https://github.com/JoeDV/TabloView/blob/main/TABLO-API.md) documented the call, as
+captured from Tablo's Android app.
 
 ### Odds and ends
 

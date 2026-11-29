@@ -61,6 +61,10 @@ overload state, and it is not the network. What provokes it:
 **It usually recovers on its own in about ten minutes.** Wait before walking to the DVR to pull
 its power. And when deploying, deploy once and leave it.
 
+**How you find out.** After 5 minutes without an answer the status dot turns red and a banner
+says how long it has been; `/healthz/tablo` answers 503, for a monitor to raise the alarm (see
+[docker.md](docker.md#health)). Both clear by themselves the moment the Tablo answers again.
+
 ## The guide
 
 **The Guide tab shows a progress bar for a long time.**
@@ -72,6 +76,38 @@ again after a restart. The rest of the site works while it runs.
 `/server/harddrives` returned something unreadable — usually because the device was busy rather
 than because the endpoint is missing. A failed read is retried after 30 seconds rather than being
 cached, so it heals itself; the log line records what the device actually said.
+
+**The banner says the guide was last loaded completely a day or more ago.**
+The nightly reload has been failing, retrying every ten minutes, for long enough to say so: the
+listings still run for days, but new ones are not arriving. It is the Tablo being too busy to
+answer every batch; see [The DVR stops answering everything](#the-dvr-stops-answering-everything).
+One complete load clears it.
+
+## Recording
+
+**There is no ● Record button.**
+The site is read-only (`TABLOWEB_NO_LOGIN` is set), the channel is a free streaming one, the
+channel has no listings, or the programme has finished. In the player it is also absent during
+multi-view and while playing a recording.
+
+**A programme is amber, or the player says ● No tuner free.**
+More is set to record at that time than the Tablo has tuners, so this one will not record. Cancel
+something that overlaps it, in the guide, and it will.
+
+**A recording is missing the start of the programme.**
+It was set to record once the programme had begun, from the player or the guide, and a recording
+starts when it is asked for: the Tablo keeps nothing of what was on before, even if someone was
+watching it. To have all of a programme, set it to record before it starts.
+
+**A recording will not delete.**
+It is still recording (it can go once it has finished), or a download is still copying it off the
+Tablo (let that finish, or delete the download). On a read-only site there is no 🗑 at all.
+
+**Something set to record in Tablo's own app is not marked in the guide.**
+The server asks the Tablo for its upcoming list every five minutes, so give it that long, or press
+**↻ Refresh** under Recordings › Upcoming. If it never shows, look in the log for *Could not read
+the Tablo's upcoming list*: until that works, changes made elsewhere wait for the nightly guide
+reload (`TABLOWEB_GUIDE_HOUR`).
 
 ## Playback
 

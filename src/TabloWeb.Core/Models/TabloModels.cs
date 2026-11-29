@@ -105,6 +105,11 @@ public sealed class Channel
     [JsonPropertyName("network")] public string? Network { get; set; }
     [JsonPropertyName("resolution")] public string? Resolution { get; set; }
     [JsonPropertyName("logos")] public List<ChannelLogo> Logos { get; set; } = new();
+    /// <summary>
+    /// The channel as the cloud lineup knows it (e.g. "S21249_053_01"), which is also how the
+    /// Tablo's upcoming list names the channel an airing is on.
+    /// </summary>
+    [JsonPropertyName("channel_identifier")] public string? Identifier { get; set; }
 
     [JsonIgnore]
     public string DisplayNumber => Minor > 0 ? $"{Major}.{Minor}" : Major.ToString();
@@ -320,7 +325,18 @@ public sealed class GuideAiring
 
 public sealed class ScheduleInfo
 {
-    [JsonPropertyName("state")] public string State { get; set; } = "none";
+    private string _state = "none";
+
+    /// <summary>
+    /// none, scheduled, conflict, skipped or unscheduled. A 4G DUAL on 2.2.58 says "conflict";
+    /// "conflicted" has been reported from elsewhere, so it is read as the same.
+    /// </summary>
+    [JsonPropertyName("state")]
+    public string State
+    {
+        get => _state;
+        set => _state = value == "conflicted" ? "conflict" : value ?? "none";
+    }
     [JsonPropertyName("qualifier")] public string? Qualifier { get; set; }
     [JsonPropertyName("skip_reason")] public string? SkipReason { get; set; }
     [JsonPropertyName("rule")] public string? Rule { get; set; }   // present on series objects

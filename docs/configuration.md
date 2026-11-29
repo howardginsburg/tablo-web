@@ -33,7 +33,7 @@ is the `serverId` shown in the sign-in chooser, and in the log line at startup.
 | `TABLOWEB_URLS` | `http://0.0.0.0:8787` | Listening address(es) |
 | `TABLOWEB_CONFIG_DIR` | `config/` beside the binary, `/config` in Docker | Credentials + keys |
 | `TABLOWEB_COOKIE_SECURE` | off | Mark the session cookie Secure |
-| `TABLOWEB_NO_LOGIN` | off | Run with no sign-in at all |
+| `TABLOWEB_NO_LOGIN` | off | Run with no sign-in at all, read-only |
 | `TABLOWEB_SAVE_CREDENTIALS` | on | Allow credentials to be written to disk |
 | `TABLOWEB_GUIDE_HOUR` | `3` | Local hour of the daily guide reload |
 | `TABLOWEB_DISCOVERY` | on | Answer network discovery (set `0` to turn off) |
@@ -71,6 +71,12 @@ behind a proxy, where the app sees http even though the browser used https.
 artwork, the video segments — becomes public to anything that can reach the port. It is a
 reasonable setting for a machine on a home network that is not reachable from outside, and a bad
 one for anything else. The app logs a warning at startup when it is on.
+
+**It also makes the site read-only**, since whoever can reach the port is using it. Everything
+still plays and the guide still shows what is set to record, but nothing can be
+[recorded](#recording) or deleted, and [Downloads](#downloads) is switched off. Nobody can make the
+server forget its Tablo account either, or install an [update](#updates). The server refuses those
+requests as well as the page leaving them out.
 
 **Network discovery lets apps on your network find the server by themselves.** An app broadcasts
 `TABLOWEB_DISCOVER` to UDP 8788 and the server answers it with a small JSON note: the site's port,
@@ -176,6 +182,55 @@ touches frames flagged interlaced — so the progressive channels pass through u
 way, and turning it off leaves visible motion judder on the 1080i ones. It looks acceptable on a
 phone and bad on a television.
 
+## Recording
+
+The Tablo does the recording, as it does for Tablo's own apps; this site only asks it to. There are
+no settings for it.
+
+- **From the guide.** Pick a programme that has not finished and press **● Record**, or
+  **Don't record** to cancel it. A programme in a series also offers the series: **All episodes**,
+  **New episodes** or **Off**, the Tablo's own three rules, with the one in force pressed.
+- **From the player.** While a channel plays live, **● Record** at the top of the player records
+  the programme on it, from then to its end: what you had already watched is not included. It
+  turns red while it records. Pressing it again stops the recording, and what was recorded until
+  then stays under Recordings.
+
+Free streaming channels cannot be recorded from here, nor can a channel without listings, and
+neither can anything on a read-only site (`TABLOWEB_NO_LOGIN`).
+
+**Conflicts.** The Tablo records as many programmes at once as it has tuners. One more is a
+conflict: amber in the guide, **● No tuner free** in the player. It does not record unless
+something that overlaps it is cancelled; then the Tablo gives it the freed tuner a second or two
+later, and the guide shows it set to record.
+
+**Upcoming.** Recordings › **Upcoming** lists everything set to record over the next two weeks,
+soonest first, a day at a time, with conflicts in amber and a count of them at the top. Pick one
+for the same choices as in the guide. It is there on a read-only site too, without the choices.
+
+**Deleting a recording.** **🗑** on a recording's artwork deletes it from the Tablo, after asking,
+for good: there is no bin to fetch it back from. That includes one marked to keep, which only
+protects it from the Tablo's own clearing out when space runs low. Downloads already made from it
+stay. It cannot be deleted while it is still recording, or while a download is still copying it
+off the Tablo, and not at all on a read-only site.
+
+**Finding things in the guide.** The search box above the guide looks through all two weeks at
+once, by words in the title or in the line under it (the episode, a film's year, the teams), and
+**Movies**, **Sports** and **New** narrow it to those, with words or without. Results replace the
+grid, a day at a time, the first 200 of them; clear the search and **All** to get the grid back.
+That is the server's memory too: typing asks the Tablo nothing.
+
+**Keeping up with Tablo's own apps.** The guide is loaded once a day (see `TABLOWEB_GUIDE_HOUR`),
+so on its own it would not know what other apps have set to record since. Every five minutes the
+server asks the Tablo for its own upcoming list, the one Tablo's apps show, and re-reads the
+programmes on it and the ones the guide had marked: a request and a batch call, not a reload. So
+something set to record or cancelled in another app shows in the guide and under Upcoming within
+five minutes, and **↻ Refresh** under Recordings asks straight away. After a change made here the
+site also asks the Tablo about every programme the change can affect, since one more recording can
+push another into conflict.
+
+The recordings themselves the server re-reads every two minutes. The Recordings tab asks for them
+each time it is opened, and **↻ Refresh** asks the Tablo there and then.
+
 ## Downloads
 
 A finished recording can be made into a file to save onto a laptop, tablet or phone and watch
@@ -220,6 +275,11 @@ Downloads side shows what is in use and what is free.
 
 Downloads survive a restart. Anything that was in progress starts again, from the conversion if
 the copy had finished.
+
+**Not on a read-only site.** With `TABLOWEB_NO_LOGIN`, Downloads is switched off: there are no ⬇
+buttons and no Downloads side to the Recordings tab, nothing new is made, and the downloads
+already made are hidden. They stay on the server, are still deleted when their time is up, and
+come back when the sign-in does.
 
 ## Encoding
 
@@ -289,3 +349,6 @@ image; a Linux checkout updates with `git pull`; neither wants a background job 
 their behalf, so the check defaults off on both and the banner never appears — `available` in
 `GET /api/update` is always `false` there even with the check turned on, since there is nothing
 for it to install. See [the Windows section of the README](../README.md#quick-start-windows).
+
+A read-only site (`TABLOWEB_NO_LOGIN`) shows no banner and refuses the install, since it would
+restart the service at any visitor's say-so; run the new MSI on the server instead.

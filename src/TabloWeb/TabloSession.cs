@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using TabloWeb.Models;
 using TabloWeb.Services;
 
@@ -82,7 +83,7 @@ public sealed class TabloSession(ILogger<TabloSession> log)
     /// </summary>
     public async Task<SignInResult> SignInAsync(Credentials credentials, CancellationToken ct)
     {
-        var client = new TabloClient();
+        var client = NewClient();
         await client.LoginAsync(credentials.Email, credentials.Password, ct);
 
         // Already serving this account and this box? Then the caller has proved who they are and
@@ -122,6 +123,7 @@ public sealed class TabloSession(ILogger<TabloSession> log)
         _guide.Clear();
         _fastGuide.Clear();
         _storage.Clear();
+        ResetHealth(guide: true);
         State = "Waiting for a Tablo sign-in.";
     }
 
@@ -138,8 +140,17 @@ public sealed class TabloSession(ILogger<TabloSession> log)
             _fastGuide.Clear();
             _storage.Clear();
         }
+        ResetHealth(guide: replacing);
         State = $"Connected to {device.Display}";
         log.LogInformation("Connected to {Device} ({Model})", device.Display, client.ServerInfo?.Model.Name);
+    }
+
+    /// <summary>A client whose every device request is counted towards <see cref="Problem"/>.</summary>
+    private TabloClient NewClient()
+    {
+        var client = new TabloClient();
+        client.DeviceContact += NoteDeviceContact;
+        return client;
     }
 
     // ------------------------------------------------------------------ connection
@@ -173,7 +184,7 @@ public sealed class TabloSession(ILogger<TabloSession> log)
         try
         {
             State = "Signing in to the Tablo account…";
-            var client = new TabloClient();
+            var client = NewClient();
             await client.LoginAsync(credentials.Email, credentials.Password, ct);
 
             State = "Looking for a Tablo on the network…";
@@ -188,6 +199,8 @@ public sealed class TabloSession(ILogger<TabloSession> log)
         catch (Exception ex)
         {
             State = "Not connected: " + ex.Message;
+            // Not reaching the DVR at all is the plainest way of it not answering.
+            NoteDeviceContact(false);
             log.LogWarning(ex, "Connect failed");
             throw;
         }
@@ -274,6 +287,17 @@ public sealed class TabloSession(ILogger<TabloSession> log)
         _recordings.GetAsync(force, () => WithRetryAsync(c => c.GetRecordingsAsync(ct), ct));
 
     /// <summary>
+    /// Delete a recording from the Tablo for good, then drop the cached list so the next look at
+    /// the recordings asks the Tablo afresh.
+    /// </summary>
+    public async Task DeleteRecordingAsync(string path, string title, CancellationToken ct = default)
+    {
+        await WithRetryAsync(async c => { await c.DeleteRecordingAsync(path, ct); return true; }, ct);
+        log.LogInformation("Deleted the recording {Title} ({Path})", title, path);
+        _recordings.Clear();
+    }
+
+    /// <summary>
     /// The guide: loaded at startup, once a day at <see cref="GuideHour"/>, and on an explicit
     /// refresh — never on a visitor's page load.
     ///
@@ -331,6 +355,7 @@ public sealed class TabloSession(ILogger<TabloSession> log)
                 {
                     log.LogInformation("Guide loaded: {Count} airings ({Recovered} batches needed the " +
                         "slow sweep)", airings.Count, stats.RecoveredBatches);
+                    Volatile.Write(ref _guideCompleteTicks, DateTime.UtcNow.Ticks);
                     return (airings, true);
                 }
 
@@ -368,6 +393,354 @@ public sealed class TabloSession(ILogger<TabloSession> log)
             }
             return new StorageBox(info?.Normalized());
         }, box => box.Info is not null);
+
+    // ------------------------------------------------------------------ recording
+
+    /// <summary>
+    /// Record one guide airing, or stop recording it, and bring the cached guide's record marks
+    /// up to date. Returns every airing whose mark was re-read, so a page can redraw them.
+    /// </summary>
+    public async Task<List<GuideAiring>> ScheduleAiringAsync(string airingPath, bool record, CancellationToken ct = default)
+    {
+        var cached = _guide.Peek()?.FirstOrDefault(a => a.Path == airingPath);
+        List<GuideAiring> recording = cached is not null && Records(cached.Schedule.State) ? [cached] : [];
+
+        await WithRetryAsync(async c => { await c.ScheduleAiringAsync(airingPath, record, ct); return true; }, ct);
+
+        log.LogInformation("{Action} {Title} ({Path})", record ? "Recording" : "Not recording",
+            cached?.Title ?? "an airing", airingPath);
+        // Something on now starts, or stops, recording straight away: Recordings has to look again.
+        if (cached is null || IsOnNow(cached)) _recordings.Clear();
+
+        return await RefreshScheduleAsync([airingPath], recording, ct);
+    }
+
+    /// <summary>Whether the cached guide has this airing finishing in the past.</summary>
+    public bool AiringEnded(string airingPath) =>
+        _guide.Peek()?.FirstOrDefault(a => a.Path == airingPath) is { } airing &&
+        TabloClient.ParseDate(airing.AiringDetails.Datetime) != DateTime.MinValue &&
+        EndOf(airing) <= DateTime.UtcNow;
+
+    /// <summary>
+    /// Whether this is an airing in the DVR's own guide: an episode, a film or a sports event,
+    /// whose paths differ in shape. Only those can be recorded, and only those are passed on.
+    /// </summary>
+    public bool IsGuideAiring(string path) => _guide.Peek()?.Any(a => a.Path == path) == true;
+
+    /// <summary>Whether this is the series of an airing in the DVR's own guide.</summary>
+    public bool IsGuideSeries(string path) => _guide.Peek()?.Any(a => a.SeriesPath == path) == true;
+
+    /// <summary>A series' recording rule: "all", "new" or "none".</summary>
+    public async Task<string> SeriesRuleAsync(string seriesPath, CancellationToken ct = default)
+    {
+        var series = await WithRetryAsync(c => c.GetSeriesAsync(seriesPath, ct), ct);
+        return series?.Schedule.Rule ?? series?.ScheduleRule ?? "none";
+    }
+
+    /// <summary>
+    /// Set a series' recording rule, then re-read its airings in the cached guide, which the DVR
+    /// schedules or unschedules to match.
+    /// </summary>
+    public async Task<List<GuideAiring>> SetSeriesRuleAsync(string seriesPath, string rule, CancellationToken ct = default)
+    {
+        var episodes = (_guide.Peek() ?? []).Where(a => a.SeriesPath == seriesPath).ToList();
+        var recording = episodes.Where(a => Records(a.Schedule.State)).ToList();
+
+        await WithRetryAsync(async c => { await c.SetSeriesRuleAsync(seriesPath, rule, ct); return true; }, ct);
+
+        log.LogInformation("Series {Title} ({Path}) set to record {Rule}",
+            episodes.FirstOrDefault()?.Title ?? "a series", seriesPath, rule);
+        if (episodes.Any(IsOnNow)) _recordings.Clear();
+
+        return await RefreshScheduleAsync(episodes.Select(a => a.Path), recording, ct);
+    }
+
+    /// <summary>
+    /// Correct the cached guide's record marks without reloading it. Re-reads the airings a change
+    /// was about, plus every upcoming one already marked: one more recording can push another into
+    /// conflict, and one fewer can bring it back. That is a batch call per 50 airings, where a full
+    /// guide load is hundreds. Changes made in Tablo's own apps still wait for the nightly reload.
+    /// <paramref name="recording"/> is what was set to record before the change.
+    /// </summary>
+    private async Task<List<GuideAiring>> RefreshScheduleAsync(
+        IEnumerable<string> paths, IReadOnlyCollection<GuideAiring> recording, CancellationToken ct)
+    {
+        var guide = _guide.Peek();
+        if (guide is null) return [];
+
+        var now = DateTime.UtcNow;
+        var cached = new Dictionary<string, GuideAiring>();
+        var wanted = new HashSet<string>(paths);
+        foreach (var airing in guide)
+        {
+            cached.TryAdd(airing.Path, airing);
+            if (IsMarked(airing.Schedule.State) && EndOf(airing) > now) wanted.Add(airing.Path);
+        }
+
+        var updated = new List<GuideAiring>();
+        foreach (var latest in await WithRetryAsync(c => c.GetAiringsAsync(wanted, ct), ct))
+        {
+            if (!cached.TryGetValue(latest.Path, out var airing)) continue;
+            airing.Schedule = latest.Schedule;
+            updated.Add(airing);
+        }
+
+        await AwaitFreedTunerAsync(recording, updated, ct);
+        return updated;
+    }
+
+    /// <summary>
+    /// A tuner freed by cancelling a recording goes to a conflict that overlaps it, but a second
+    /// or two after the cancel rather than at once (seen on a 4G DUAL), so the first re-read still
+    /// has the conflict. Look at those conflicts again, briefly, until the DVR moves one.
+    /// </summary>
+    private async Task AwaitFreedTunerAsync(
+        IReadOnlyCollection<GuideAiring> recording, List<GuideAiring> updated, CancellationToken ct)
+    {
+        var freed = recording.Where(a => !Records(a.Schedule.State)).ToList();
+        var waiting = updated.Where(a => a.Schedule.State == "conflict" && freed.Any(f => Overlap(f, a))).ToList();
+        for (var look = 0; look < 4 && waiting.Count > 0; look++)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1.5), ct);
+            var moved = false;
+            foreach (var latest in await WithRetryAsync(c => c.GetAiringsAsync(waiting.Select(a => a.Path), ct), ct))
+            {
+                var airing = waiting.FirstOrDefault(a => a.Path == latest.Path);
+                if (airing is null || airing.Schedule.State == latest.Schedule.State) continue;
+                airing.Schedule = latest.Schedule;
+                moved = true;
+            }
+            if (moved) return;
+        }
+    }
+
+    /// <summary>
+    /// Set to record: <c>scheduled</c>, or <c>recording</c>, taken to mean the same should a DVR
+    /// report it. The other states are <c>none</c>, <c>conflict</c> (set to record, but no tuner
+    /// is free), and for an episode of a series that has a rule, <c>skipped</c> (the rule passes
+    /// over it, as "new" does a rerun) and <c>unscheduled</c> (cancelled by itself).
+    /// </summary>
+    internal static bool Records(string state) => state is "scheduled" or "recording";
+
+    private static bool IsMarked(string state) => Records(state) || state == "conflict";
+
+    private static bool Overlap(GuideAiring a, GuideAiring b) =>
+        TabloClient.ParseDate(a.AiringDetails.Datetime) < EndOf(b) &&
+        TabloClient.ParseDate(b.AiringDetails.Datetime) < EndOf(a);
+
+    private static DateTime EndOf(GuideAiring airing) =>
+        TabloClient.ParseDate(airing.AiringDetails.Datetime).AddSeconds(airing.AiringDetails.Duration);
+
+    private static bool IsOnNow(GuideAiring airing)
+    {
+        var now = DateTime.UtcNow;
+        return TabloClient.ParseDate(airing.AiringDetails.Datetime) <= now && EndOf(airing) > now;
+    }
+
+    // ------------------------------------------------------------------ from memory
+
+    /// <summary>
+    /// Everything set to record from now on, conflicts included, soonest first. Straight from the
+    /// cached guide, so it costs the Tablo nothing; its marks are kept in line with the Tablo's own
+    /// upcoming list every five minutes (see <see cref="CheckUpcomingAsync"/>). Null until a guide
+    /// has loaded.
+    /// </summary>
+    public List<GuideAiring>? Upcoming()
+    {
+        if (_guide.Peek() is not { } guide) return null;
+        var now = DateTime.UtcNow;
+        return guide.Where(a => IsMarked(a.Schedule.State) && EndOf(a) > now)
+            .OrderBy(a => TabloClient.ParseDate(a.AiringDetails.Datetime))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Every airing that has not finished, for the guide search: the DVR's own, and the free
+    /// streaming channels' unless they are left out. Null until a guide has loaded. Unlike
+    /// <see cref="GuideAsync"/> this never starts a load, however old the guide is.
+    /// </summary>
+    public IEnumerable<GuideAiring>? AiringsAhead(bool antennaOnly)
+    {
+        if (_guide.Peek() is not { } guide) return null;
+        var now = DateTime.UtcNow;
+        var all = antennaOnly ? guide : guide.Concat(_fastGuide.Peek() ?? []);
+        return all.Where(a => EndOf(a) > now);
+    }
+
+    // ------------------------------------------------------------ the Tablo's upcoming list
+
+    /// <summary>How often to ask the Tablo what it has set to record.</summary>
+    private static readonly TimeSpan UpcomingEvery = TimeSpan.FromMinutes(5);
+    /// <summary>How soon someone may ask again, with the Refresh button.</summary>
+    private static readonly TimeSpan UpcomingAgain = TimeSpan.FromSeconds(30);
+    /// <summary>A cloud guide airing ID, "LH-…-&lt;channel identifier&gt;-T&lt;start, Unix seconds&gt;".</summary>
+    private static readonly Regex CloudAiringId = new(@"^LH-.+-(?<channel>[A-Za-z0-9_]+)-T(?<start>\d+)$");
+    private readonly SemaphoreSlim _upcomingGate = new(1, 1);
+    private DateTime _upcomingDueUtc = DateTime.MinValue;
+    private DateTime? _upcomingCheckedUtc;
+    // The last failure logged, so one that lasts is logged once rather than every five minutes.
+    private string? _upcomingFailure;
+
+    /// <summary>When the Tablo's own upcoming list was last read, or null if it has not been.</summary>
+    public DateTime? UpcomingCheckedUtc => _upcomingCheckedUtc;
+
+    /// <summary>
+    /// Bring the cached guide's record marks into line with what the Tablo has set to record,
+    /// whichever app set it. Reads the Tablo's own upcoming list, then re-reads the airings on it
+    /// and the ones the cache has marked: a request and a batch call or two, where learning the
+    /// same from the guide would mean reloading all of it. Every five minutes from the warm-up,
+    /// or <paramref name="now"/> when someone asks, though not twice in 30 seconds. Never while a
+    /// guide load has the Tablo busy, and not before there is a guide to correct.
+    /// </summary>
+    public async Task CheckUpcomingAsync(bool now, CancellationToken ct)
+    {
+        if (_guide.Peek() is null || GuideProgress is not null) return;
+        // The warm-up passes by if a check is already under way; someone asking waits for it.
+        if (now) await _upcomingGate.WaitAsync(ct);
+        else if (!await _upcomingGate.WaitAsync(0, ct)) return;
+        try
+        {
+            var due = now ? (_upcomingCheckedUtc ?? DateTime.MinValue) + UpcomingAgain : _upcomingDueUtc;
+            if (DateTime.UtcNow < due || _guide.Peek() is not { } guide) return;
+            // A failed look waits its five minutes like any other.
+            _upcomingDueUtc = DateTime.UtcNow + UpcomingEvery;
+
+            var ids = await WithRetryAsync(c => c.GetUpcomingAsync(ct), ct);
+
+            // The list names an antenna airing by its cloud guide ID, "LH-<id>-<channel>-T<start>":
+            // the channel's identifier and the start in Unix seconds, which find it in the cache.
+            // A path or a number is taken as it comes. Anything else (a free streaming recording,
+            // or an airing beyond the guide) is left out.
+            var byPath = new Dictionary<string, GuideAiring>();
+            var byId = new Dictionary<long, GuideAiring>();
+            var bySlot = new Dictionary<(string, long), GuideAiring>();
+            var channelIds = (_channels.Peek() ?? [])
+                .Where(c => !string.IsNullOrEmpty(c.Channel.Identifier))
+                .GroupBy(c => c.Path).ToDictionary(g => g.Key, g => g.First().Channel.Identifier!);
+            foreach (var airing in guide)
+            {
+                byPath.TryAdd(airing.Path, airing);
+                byId.TryAdd(airing.ObjectId, airing);
+                var channel = airing.AiringDetails.Channel?.Channel?.Identifier
+                    ?? (airing.AiringDetails.ChannelPath is { } path && channelIds.TryGetValue(path, out var known) ? known : null);
+                var start = TabloClient.ParseDate(airing.AiringDetails.Datetime);
+                if (channel is not null && start != DateTime.MinValue)
+                    bySlot.TryAdd((channel, (long)(start - DateTime.UnixEpoch).TotalSeconds), airing);
+            }
+            var listed = new HashSet<string>();
+            string? unknown = null;
+            foreach (var id in ids)
+            {
+                var path = id.Split('?')[0];
+                if (byPath.ContainsKey(path)) listed.Add(path);
+                else if (long.TryParse(id, out var number) && byId.TryGetValue(number, out var found)) listed.Add(found.Path);
+                else if (CloudAiringId.Match(id) is { Success: true } m &&
+                         bySlot.TryGetValue((m.Groups["channel"].Value, long.Parse(m.Groups["start"].Value)), out var slot))
+                    listed.Add(slot.Path);
+                else unknown ??= id;
+            }
+
+            var ahead = DateTime.UtcNow;
+            var before = guide.Where(a => listed.Contains(a.Path) || (IsMarked(a.Schedule.State) && EndOf(a) > ahead))
+                .GroupBy(a => a.Path).ToDictionary(g => g.Key, g => g.First().Schedule.State);
+            var changed = (await RefreshScheduleAsync(listed, [], ct))
+                .Count(a => before.TryGetValue(a.Path, out var state) && state != a.Schedule.State);
+
+            if (_upcomingCheckedUtc is null || _upcomingFailure is not null || changed > 0)
+                log.LogInformation(
+                    "The Tablo's upcoming list: {Listed} set to record{Changed}{Unknown}",
+                    listed.Count,
+                    changed > 0 ? $"; {changed} marks changed since the last look" : "",
+                    unknown is null ? "" : $"; {ids.Count - listed.Count} not in the guide, e.g. {unknown}");
+            _upcomingCheckedUtc = DateTime.UtcNow;
+            _upcomingFailure = null;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            if (ex.Message != _upcomingFailure)
+                log.LogWarning("Could not read the Tablo's upcoming list ({Message}). Recordings set " +
+                    "in other apps show after the nightly guide reload until it can.", ex.Message);
+            _upcomingFailure = ex.Message;
+        }
+        finally { _upcomingGate.Release(); }
+    }
+
+    // ------------------------------------------------------------------ health
+
+    // When the DVR last answered a request, when it last did not, and when the guide last loaded
+    // in full: ticks, 0 for never, since every thread that talks to the Tablo notes them.
+    private long _answeredTicks, _unansweredTicks, _guideCompleteTicks;
+    // Start-up, or the last sign-in or sign-out: what the grace periods count from.
+    private long _sinceTicks = DateTime.UtcNow.Ticks;
+
+    /// <summary>How long the DVR may go unanswering before that is a problem.</summary>
+    private static readonly TimeSpan SilenceLimit = TimeSpan.FromMinutes(5);
+    /// <summary>How long a first guide load may take, retries and all, before that is one.</summary>
+    private static readonly TimeSpan GuideGrace = TimeSpan.FromMinutes(30);
+    /// <summary>
+    /// How old the guide may get: a day, plus the hours a failed nightly reload spends retrying
+    /// every ten minutes before it is worth telling anyone.
+    /// </summary>
+    private static readonly TimeSpan GuideMaxAge = TimeSpan.FromHours(27);
+
+    private void NoteDeviceContact(bool answered)
+    {
+        if (answered) Volatile.Write(ref _answeredTicks, DateTime.UtcNow.Ticks);
+        else Volatile.Write(ref _unansweredTicks, DateTime.UtcNow.Ticks);
+    }
+
+    /// <param name="guide">Forget the last full guide load too: it was of another DVR, or none.</param>
+    private void ResetHealth(bool guide)
+    {
+        Volatile.Write(ref _sinceTicks, DateTime.UtcNow.Ticks);
+        Volatile.Write(ref _unansweredTicks, 0);
+        if (guide) Volatile.Write(ref _guideCompleteTicks, 0);
+    }
+
+    /// <summary>When the DVR last answered anything, or null if it has not.</summary>
+    public DateTime? LastAnswerUtc => FromTicks(Volatile.Read(ref _answeredTicks));
+
+    /// <summary>When the guide last loaded with every airing in it, or null if it has not.</summary>
+    public DateTime? GuideCompleteUtc => FromTicks(Volatile.Read(ref _guideCompleteTicks));
+
+    /// <summary>
+    /// What is wrong with the DVR as far as this server can tell, or null when nothing is: it has
+    /// stopped answering, or the guide has not loaded in full for over a day. Worked out from the
+    /// calls the server makes anyway, so it asks the Tablo nothing and can be polled freely.
+    /// </summary>
+    public string? Problem()
+    {
+        if (NeedsCredentials) return "Nobody has signed in to a Tablo account yet.";
+
+        var now = DateTime.UtcNow.Ticks;
+        var since = Volatile.Read(ref _sinceTicks);
+        // Quiet is not the same as unwell: only going unanswered after asking counts, and the
+        // warm-up asks for the recordings every two minutes whatever anyone is doing.
+        var heard = Math.Max(Volatile.Read(ref _answeredTicks), since);
+        if (Volatile.Read(ref _unansweredTicks) > heard && now - heard > SilenceLimit.Ticks)
+            return _client is null
+                ? $"Not connected to the Tablo for {Span(now - heard)}."
+                : $"The Tablo has not answered for {Span(now - heard)}.";
+
+        var guide = Volatile.Read(ref _guideCompleteTicks);
+        if (guide == 0)
+            return now - since > GuideGrace.Ticks
+                ? $"The guide has not loaded completely in {Span(now - since)} of trying."
+                : null;
+        return now - guide > GuideMaxAge.Ticks
+            ? $"The guide was last loaded completely {Span(now - guide)} ago."
+            : null;
+    }
+
+    private static DateTime? FromTicks(long ticks) => ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
+
+    private static string Span(long ticks)
+    {
+        var span = TimeSpan.FromTicks(ticks);
+        return span.TotalMinutes < 120 ? $"{(int)span.TotalMinutes} minutes"
+            : span.TotalHours < 48 ? $"{(int)span.TotalHours} hours"
+            : $"{(int)span.TotalDays} days";
+    }
 
     /// <summary>
     /// How long to wait before another go at a guide that came back incomplete. Long enough
@@ -430,6 +803,8 @@ public sealed class TabloSession(ILogger<TabloSession> log)
                         log.LogInformation("Daily guide refresh starting; next at {Next}", nextGuide);
                     }
                     await GuideAsync(due, ct);
+                    // What other apps have set to record since: the guide only reloads nightly.
+                    await CheckUpcomingAsync(false, ct);
                 }
                 // Only a real shutdown ends the loop. An HttpClient timeout also surfaces as a
                 // TaskCanceledException, and treating that as shutdown silently killed the warmer —
@@ -479,6 +854,9 @@ internal sealed class Cache<T>(TimeSpan lifetime) where T : class
 
     public bool HasValue => _value is not null;
     public bool Fresh => _value is not null && DateTime.UtcNow - _loadedUtc < lifetime;
+
+    /// <summary>Whatever is held now, fresh or not. Never loads.</summary>
+    public T? Peek() => _value;
 
     /// <summary>How soon to try again after a load that came back empty.</summary>
     private static readonly TimeSpan RetrySoon = TimeSpan.FromSeconds(30);
